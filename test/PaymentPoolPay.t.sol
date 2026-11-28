@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Vm} from "forge-std/Vm.sol";
 import {IERC20Errors, IERC1155Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 
 import {CLIENT_TOKEN_ID, IClientToken} from "../src/interfaces/IClientToken.sol";
@@ -108,7 +109,29 @@ contract PaymentPoolPayTest is PaymentPoolTestBase {
         pool.payForAccess(1, PRICE, address(0));
     }
 
+    /// @dev A wallet whose access ran out (or ends exactly now) restarts from now, whatever the gap.
+    function testFuzz_Cap_FromExpiredToken(uint256 gap, uint8 units) public {
+        units = uint8(bound(units, 1, MAX_UNITS));
+        gap = bound(gap, 0, 3650 days);
+        _pay(alice, 1);
+        vm.warp(T0 + UNIT + gap);
+        uint256 duration = uint256(units) * UNIT + (units == MAX_UNITS ? BONUS : 0);
+        assertEq(_pay(alice, units), block.timestamp + duration);
+    }
+
     // ------------------------------------------------------------------ payForAccess: reverts
+
+    /// @dev Settings that make the time bought too long for a uint48 revert instead of truncating it.
+    function test_Pay_RevertsWhenDurationOverflowsUint48() public {
+        uint48 unitLength = type(uint48).max / 2 + 100;
+        vm.prank(safe);
+        pool.setPricing(1, unitLength, 2, 0);
+        _giveUsdc(alice, 2);
+        uint256 duration = 2 * uint256(unitLength);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(SafeCast.SafeCastOverflowedUintDowncast.selector, 48, duration));
+        pool.payForAccess(2, 2, address(0));
+    }
 
     function test_Pay_RevertsForInvalidUnits() public {
         _giveUsdc(alice, 100 * PRICE);

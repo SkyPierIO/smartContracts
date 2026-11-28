@@ -100,6 +100,19 @@ contract PaymentPoolUpgradeTest is PaymentPoolTestBase {
         assertEq(_received(NETWORK), 10_500_000 + 3_250_000);
     }
 
+    /// @dev A fix can be shipped while payments and claims are stopped; the pause survives the upgrade.
+    function test_Upgrade_WorksWhilePaused() public {
+        _populate();
+        PaymentPoolV2Mock v2 = _newV2();
+        vm.startPrank(safe);
+        pool.pause();
+        pool.upgradeToAndCall(address(v2), abi.encodeCall(PaymentPoolV2Mock.initializeV2, (7)));
+        vm.stopPrank();
+        assertTrue(pool.paused());
+        assertEq(PaymentPoolV2Mock(address(pool)).version(), 2);
+        _assertRawSlots(address(pool));
+    }
+
     function test_Upgrade_ReinitializerRunsOnce() public {
         PaymentPoolV2Mock v2 = _newV2();
         vm.prank(safe);

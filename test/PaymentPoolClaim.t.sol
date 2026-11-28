@@ -239,6 +239,39 @@ contract PaymentPoolClaimTest is PaymentPoolTestBase {
         pool.claim(NETWORK, 900_000, proof);
     }
 
+    /// @dev A one-leaf tree: the root is the leaf and the proof is empty.
+    function test_Claim_SingleLeafTreeWithEmptyProof() public {
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = TestMerkle.leaf(NETWORK, carol, 1_000);
+        _postRoot(NETWORK, leaves, 1_000);
+        bytes32[] memory proof = TestMerkle.proof(leaves, 0);
+        assertEq(proof.length, 0);
+        vm.prank(carol);
+        assertEq(pool.claim(NETWORK, 1_000, proof), 1_000);
+    }
+
+    /// @dev An odd number of leaves: the last one moves up a level unpaired, so its proof is one hash shorter.
+    function test_Claim_OddLeafCountTree() public {
+        address[] memory accounts = new address[](3);
+        accounts[0] = alice;
+        accounts[1] = bob;
+        accounts[2] = carol;
+        uint256[] memory amounts = new uint256[](3);
+        amounts[0] = 100_000;
+        amounts[1] = 200_000;
+        amounts[2] = 300_000;
+        bytes32[] memory leaves = _leaves(NETWORK, accounts, amounts);
+        _postRoot(NETWORK, leaves, 600_000);
+        assertEq(TestMerkle.proof(leaves, 0).length, 2);
+        assertEq(TestMerkle.proof(leaves, 2).length, 1);
+        for (uint256 i; i < 3; ++i) {
+            bytes32[] memory proof = TestMerkle.proof(leaves, i);
+            vm.prank(accounts[i]);
+            assertEq(pool.claim(NETWORK, amounts[i], proof), amounts[i]);
+        }
+        assertEq(_claimed(NETWORK), 600_000);
+    }
+
     // ------------------------------------------------------------------ claimMany
 
     function test_ClaimMany_TwoPoolsOneTransfer() public {
@@ -323,6 +356,20 @@ contract PaymentPoolClaimTest is PaymentPoolTestBase {
         pool.claimMany(requests);
         assertEq(pool.claimedOf(NETWORK, alice), 0);
         assertEq(usdc.balanceOf(alice), 0);
+    }
+
+    /// @dev The proof is checked before the nothing-new skip: a bad proof reverts even on an entry that pays 0.
+    function test_ClaimMany_InvalidProofOnNothingNewEntryRevertsAll() public {
+        vm.prank(alice);
+        pool.claim(NETWORK, 600_000, TestMerkle.proof(networkLeaves, 0));
+
+        IPaymentPool.ClaimRequest[] memory requests = _aliceBoth();
+        requests[0].proof = new bytes32[](1);
+        requests[0].proof[0] = keccak256("wrong");
+        vm.prank(alice);
+        vm.expectRevert(IPaymentPool.InvalidProof.selector);
+        pool.claimMany(requests);
+        assertEq(pool.claimedOf(BUILDER, alice), 0);
     }
 
     function test_ClaimMany_OneShortPoolRevertsAll() public {

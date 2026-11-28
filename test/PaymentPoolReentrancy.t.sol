@@ -27,6 +27,8 @@ contract PaymentPoolReentrancyTest is PaymentPoolTestBase {
         assertTrue(payer.hasPaidDuringHook());
     }
 
+    /// @dev Also stopped by ClientToken's own guard (same error), so the fundPool and claim tests below are the ones
+    /// that prove PaymentPool's guard on payForAccess.
     function test_Hook_CannotReenterPayForAccess() public {
         payer.setReentry(abi.encodeCall(IPaymentPool.payForAccess, (1, PRICE, address(0))));
         _payAndExpectBlocked();

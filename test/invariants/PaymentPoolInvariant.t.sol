@@ -14,7 +14,9 @@ import {TestMerkle} from "../utils/TestMerkle.sol";
 
 /// @notice Drives PaymentPool with random payments, top-ups, root postings, claims, pauses and time passing.
 /// @dev Roots follow the payout-script rule: each account's cumulative amount only grows, and a tree's total never
-/// exceeds what its pool has received. Every expected revert is checked by its error; anything else is counted.
+/// exceeds what its pool has received. Every expected revert is checked by its error; anything else, including a
+/// revert in an admin action, is counted in `unexpectedReverts`, so a broken action can't fail silently.
+/// Read state before `vm.prank`: a prank applies to the next call, view calls included.
 contract PaymentPoolHandler is Test {
     PaymentPool public immutable pool;
     ClientToken public immutable token;
@@ -34,6 +36,8 @@ contract PaymentPoolHandler is Test {
     uint256 public unexpectedReverts;
     uint256 public pausedRefusals;
     uint256 public claims;
+    uint256 public pauseToggles;
+    uint256 public settingsChanges;
 
     constructor(PaymentPool pool_, ClientToken token_, MockUSDC usdc_, address safe_, address[] memory actors_) {
         pool = pool_;
@@ -89,9 +93,12 @@ contract PaymentPoolHandler is Test {
         usdc.mint(funder, amount);
         vm.startPrank(funder);
         usdc.approve(address(pool), amount);
-        pool.fundPool(IPaymentPool.Pool(p), amount); // works paused or not
+        try pool.fundPool(IPaymentPool.Pool(p), amount) {
+            fundedInto[p] += amount; // works paused or not
+        } catch {
+            unexpectedReverts++;
+        }
         vm.stopPrank();
-        fundedInto[p] += amount;
     }
 
     /// @dev Gives part of the pool's unallocated money to one account, rebuilds the tree and posts it.
@@ -99,13 +106,19 @@ contract PaymentPoolHandler is Test {
         uint8 p = uint8(poolSeed % 2);
         (, uint256 received,,,) = pool.poolLedger(IPaymentPool.Pool(p));
         extra = bound(extra, 0, received - treeTotal[p]);
-        cumulative[p][_actor(actorSeed)] += extra;
-        treeTotal[p] += extra;
+        address actor = _actor(actorSeed);
+        cumulative[p][actor] += extra;
+        uint256 total = treeTotal[p] + extra;
 
-        bytes32[] memory leaves = _leaves(p);
+        bytes32 root = TestMerkle.root(_leaves(p));
         vm.prank(safe);
-        pool.setMerkleRoot(IPaymentPool.Pool(p), TestMerkle.root(leaves), treeTotal[p], uint48(block.timestamp));
-        hasRoot[p] = true;
+        try pool.setMerkleRoot(IPaymentPool.Pool(p), root, total, uint48(block.timestamp)) {
+            treeTotal[p] = total;
+            hasRoot[p] = true;
+        } catch {
+            cumulative[p][actor] -= extra;
+            unexpectedReverts++;
+        }
     }
 
     function claim(uint256 actorSeed, uint256 poolSeed) external {
@@ -163,12 +176,40 @@ contract PaymentPoolHandler is Test {
     }
 
     function togglePause() external {
+        bool wasPaused = pool.paused(); // read first: a prank would apply to this view call
         vm.prank(safe);
-        if (pool.paused()) {
-            pool.unpause();
+        if (wasPaused) {
+            try pool.unpause() {
+                pauseToggles++;
+            } catch {
+                unexpectedReverts++;
+            }
         } else {
-            pool.pause();
+            try pool.pause() {
+                pauseToggles++;
+            } catch {
+                unexpectedReverts++;
+            }
         }
+    }
+
+    /// @dev Changes the price and the split, so payments leave rounding remainders for the split invariant.
+    function setSettings(uint256 price, uint256 bps) external {
+        (, uint48 unitLength, uint16 maxUnits, uint48 bonus) = pool.pricing();
+        price = bound(price, 1, 10_000_000);
+        bps = bound(bps, 0, 10_000);
+        vm.startPrank(safe);
+        try pool.setPricing(price, unitLength, maxUnits, bonus) {
+            settingsChanges++;
+        } catch {
+            unexpectedReverts++;
+        }
+        try pool.setNetworkSplitBps(uint16(bps)) {
+            settingsChanges++;
+        } catch {
+            unexpectedReverts++;
+        }
+        vm.stopPrank();
     }
 
     function warp(uint256 secondsAhead) external {
@@ -176,10 +217,6 @@ contract PaymentPoolHandler is Test {
     }
 
     // ------------------------------------------------------------------ helpers
-
-    function actorCount() external view returns (uint256) {
-        return actors.length;
-    }
 
     function _actor(uint256 seed) internal view returns (address) {
         return actors[seed % actors.length];
@@ -260,5 +297,64 @@ contract PaymentPoolInvariantTest is PaymentPoolTestBase {
     /// @dev Every revert the handler met was the expected one.
     function invariant_NoUnexpectedReverts() public view {
         assertEq(handler.unexpectedReverts(), 0);
+    }
+}
+
+/// @notice Checks the handler itself: each action does what it says, so the invariants above can't pass vacuously.
+/// Gemini's review of PR #13 found `togglePause` reverting on every call; this would have caught it.
+contract PaymentPoolHandlerTest is PaymentPoolTestBase {
+    PaymentPoolHandler internal handler;
+
+    function setUp() public override {
+        super.setUp();
+        address[] memory actors = new address[](4);
+        actors[0] = alice;
+        actors[1] = bob;
+        actors[2] = carol;
+        actors[3] = stranger;
+        handler = new PaymentPoolHandler(pool, token, usdc, safe, actors);
+    }
+
+    function test_Handler_TogglePausePausesAndUnpauses() public {
+        handler.togglePause();
+        assertTrue(pool.paused());
+        handler.togglePause();
+        assertFalse(pool.paused());
+        assertEq(handler.pauseToggles(), 2);
+        assertEq(handler.unexpectedReverts(), 0);
+    }
+
+    /// @dev One pass through every action, paused and unpaused, with a split that leaves a remainder.
+    function test_Handler_EveryActionReachesItsSuccessPath() public {
+        handler.pay(0, 3); // alice
+        handler.fund(1, 1_000_000);
+        handler.postRoot(0, 0, _unallocated(NETWORK)); // all of the Network Pool to alice
+        handler.claim(0, 0);
+        assertEq(usdc.balanceOf(alice), _received(NETWORK));
+
+        handler.togglePause();
+        handler.pay(1, 1); // refused: paused
+        handler.claim(0, 0); // refused: paused
+        handler.fund(0, 1); // works while paused
+        handler.postRoot(0, 1, 1); // works while paused: 1 base unit to bob
+        assertEq(handler.pausedRefusals(), 2);
+        handler.togglePause();
+
+        handler.setSettings(4_999_999, 3333);
+        handler.pay(1, 1); // bob, 4_999_999 x 3333 / 10_000 leaves a remainder
+        assertEq(handler.settingsChanges(), 2);
+        assertEq(_received(NETWORK), handler.networkFromPayments() + handler.fundedInto(0));
+
+        handler.postRoot(1, 1, _unallocated(BUILDER)); // all of the Builder Pool to bob
+        handler.claimBoth(1);
+        assertEq(usdc.balanceOf(bob), 1 + _received(BUILDER));
+        handler.warp(1 days);
+
+        assertEq(handler.claims(), 2);
+        assertEq(handler.unexpectedReverts(), 0);
+    }
+
+    function _unallocated(IPaymentPool.Pool p) private view returns (uint256) {
+        return _received(p) - handler.treeTotal(uint8(p));
     }
 }

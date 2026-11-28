@@ -193,7 +193,7 @@ interface IPaymentPool {
 
     /// @notice Changes the price settings. Applies to purchases from the next transaction on.
     /// @dev Only DEFAULT_ADMIN_ROLE. Reverts with {InvalidPricing} if `price`, `unitLength` or `maxUnits` is 0, or
-    /// if `fullTermBonus` is longer than `unitLength` (a full-term purchase would always pass the expiry cap).
+    /// if `fullTermBonus` is longer than `unitLength` (a full-term purchase would always go past the expiry cap).
     /// `fullTermBonus` may be 0. Emits {PricingUpdated}. Runbook: `maxPayment` protects buyers from a price change
     /// but not from a shorter unit or bonus, so change `unitLength` or `fullTermBonus` only while paused.
     /// @param price USDC per unit, in base units.

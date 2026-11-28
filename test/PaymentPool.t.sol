@@ -215,6 +215,14 @@ contract PaymentPoolSetupTest is PaymentPoolTestBase {
         pool.setNetworkSplitBps(10_001);
     }
 
+    function test_SetNetworkSplitBps_WorksWhilePaused() public {
+        vm.startPrank(safe);
+        pool.pause();
+        pool.setNetworkSplitBps(5000);
+        vm.stopPrank();
+        assertEq(pool.networkSplitBps(), 5000);
+    }
+
     function test_SetNetworkSplitBps_OnlyAdmin() public {
         vm.prank(stranger);
         vm.expectRevert(_unauthorized(stranger, Roles.DEFAULT_ADMIN_ROLE));
