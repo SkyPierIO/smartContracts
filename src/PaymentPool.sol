@@ -72,7 +72,9 @@ contract PaymentPool is
         uint48 fullTermBonus,
         uint16 networkSplitBps_
     ) external initializer {
-        if (admin == address(0) || usdc_ == address(0) || clientToken_ == address(0)) revert ZeroAddress();
+        if (admin == address(0) || usdc_ == address(0) || clientToken_ == address(0)) {
+            revert ZeroAddress();
+        }
         if (!ERC165Checker.supportsInterface(clientToken_, type(IClientToken).interfaceId)) {
             revert InvalidClientToken(clientToken_);
         }
