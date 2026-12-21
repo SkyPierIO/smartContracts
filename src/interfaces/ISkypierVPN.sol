@@ -28,10 +28,13 @@ bytes32 constant REGISTER_NODE_TYPEHASH = keccak256("RegisterNode(address operat
 /// - Registration needs the node key's consent: an EIP-712 signature, by the key inside the PeerID, over
 ///   RegisterNode(operator, peerId). This stops an operator registering a PeerID it doesn't run. The node
 ///   key's Ethereum-style address (`nodeKey`) is stored and emitted.
+/// - The registry stores no PeerID: `nodeId` is its hash, and the PeerID itself is in {NodeRegistered}. To find a
+///   node's PeerID, read that event and check that its hash is the node id.
 /// - One operator per PeerID, for life: once registered, no other operator can take it.
 /// - Lifecycle: None -> Pending (registered) -> Validated -> Deactivated. The same operator can register a
 ///   Deactivated PeerID again; it goes back to Pending and needs validating again.
-/// - A validator can't validate a node it operates.
+/// - A validator can't validate a node it operates, and no one can validate a node while its operator doesn't
+///   hold OPERATOR_ROLE.
 /// - A node is operational while it is Validated and its operator holds OPERATOR_ROLE. Revoking the role stops
 ///   all of that operator's nodes at once; granting it again revives its Validated nodes.
 /// - An operator's referrer is recorded once, at its first registration, and can't be the operator.
@@ -40,7 +43,9 @@ bytes32 constant REGISTER_NODE_TYPEHASH = keccak256("RegisterNode(address operat
 /// Signing for a node (the Go node's "sign registration" step): take the node's secp256k1 private key, build
 /// the EIP-712 digest with {registrationDigest} (or off-chain with the same domain: name "SkypierVPN",
 /// version "1", the chain id and this contract's address), and sign it the Ethereum way (65 bytes r, s, v).
-/// libp2p's own Sign (SHA-256 and DER) produces a different signature and is rejected.
+/// The `v` byte comes last and must be 27 or 28. go-ethereum's crypto.Sign returns r, s, v with v = 0 or 1: add 27.
+/// decred's ecdsa.SignCompact, with isCompressedKey false, returns v (27 or 28) first: move it to the end. libp2p's
+/// own Sign (SHA-256 and DER) produces a different signature and is rejected.
 interface ISkypierVPN {
     /// @notice Where a node is in its lifecycle.
     enum NodeStatus {
@@ -85,16 +90,19 @@ interface ISkypierVPN {
     /// @notice An operator's referrer was recorded, at its first registration.
     event OperatorReferrerRecorded(address indexed operator, address indexed referrer);
 
-    /// @notice The caller doesn't hold OPERATOR_ROLE.
+    /// @notice `account` doesn't hold OPERATOR_ROLE: the caller of {registerNode}, or the operator of the node
+    /// passed to {validateNode}.
     error NotWhitelisted(address account);
 
     /// @notice The PeerID belongs to another operator.
     error PeerIdTaken(bytes32 nodeId, address operator);
 
-    /// @notice The PeerID is not a {SECP256K1_PEER_ID_LENGTH}-byte secp256k1 PeerID.
+    /// @notice The PeerID is not a {SECP256K1_PEER_ID_LENGTH}-byte secp256k1 PeerID: wrong length, wrong prefix, or
+    /// a compressed-key prefix byte other than 0x02 or 0x03.
     error InvalidPeerId();
 
-    /// @notice `pubKeyY` doesn't complete the key in the PeerID: wrong parity, or not on the curve.
+    /// @notice `pubKeyY` doesn't complete the key in the PeerID: x or y not below the field prime, wrong parity, or
+    /// not on the curve.
     error InvalidNodeKey();
 
     /// @notice The signature isn't the node key's signature over this operator and PeerID.
@@ -115,13 +123,16 @@ interface ISkypierVPN {
     /// @notice An operator named itself as referrer on its first registration.
     error SelfReferral();
 
+    /// @notice `initialize` was given the zero address as admin.
+    error ZeroAddress();
+
     /// @notice Registers a node for the caller, or registers again a node the caller deactivated.
     /// @dev Only OPERATOR_ROLE ({NotWhitelisted} otherwise). Checks, in order:
     /// - `peerId` is a secp256k1 PeerID ({InvalidPeerId});
-    /// - `pubKeyY` is the y coordinate that matches the compressed key in `peerId`: same parity as its prefix
-    ///   byte (0x02 even, 0x03 odd), below the field prime, and on the curve ({InvalidNodeKey});
-    /// - `nodeSignature` recovers to the address keccak256(x, y) of that key, over {registrationDigest} for
-    ///   the caller ({InvalidNodeSignature}; high-s signatures are rejected);
+    /// - `pubKeyY` is the y coordinate that matches the compressed key in `peerId`: x and y below the field
+    ///   prime, same parity as the key's prefix byte (0x02 even, 0x03 odd), and on the curve ({InvalidNodeKey});
+    /// - `nodeSignature` is 65 bytes (r, s, v) with v = 27 or 28 and a low s, and recovers to the address
+    ///   keccak256(x, y) of that key, over {registrationDigest} for the caller ({InvalidNodeSignature});
     /// - the PeerID is new, or Deactivated and the caller's ({PeerIdTaken} for another operator's,
     ///   {InvalidStatus} if it is Pending or Validated).
     /// The node becomes Pending. On the caller's first registration a non-zero `referrer` is recorded for
@@ -130,25 +141,28 @@ interface ISkypierVPN {
     /// @param peerId The PeerID in binary form ({SECP256K1_PEER_ID_LENGTH} bytes).
     /// @param referrer Who referred the operator; zero for none. Only read on its first registration.
     /// @param pubKeyY The y coordinate of the node's public key; x is inside `peerId`.
-    /// @param nodeSignature The node key's 65-byte signature over {registrationDigest}(caller, peerId).
+    /// @param nodeSignature The node key's 65-byte signature (r, s, v; v = 27 or 28) over
+    /// {registrationDigest}(caller, peerId).
     /// @return nodeId keccak256 of `peerId`.
     function registerNode(bytes calldata peerId, address referrer, bytes32 pubKeyY, bytes calldata nodeSignature)
         external
         returns (bytes32 nodeId);
 
     /// @notice Validates a Pending node, making it Validated.
-    /// @dev Only VALIDATOR_ROLE, and not the node's operator. Reverts with {UnknownNode}, {InvalidStatus} or
-    /// {SelfValidation}. Emits {NodeValidated}.
+    /// @dev Only VALIDATOR_ROLE, not the node's operator, and only while the node's operator holds OPERATOR_ROLE.
+    /// Reverts, in this order, with {UnknownNode}, {InvalidStatus}, {SelfValidation} or
+    /// {NotWhitelisted}(operator). Emits {NodeValidated}.
     /// @param nodeId keccak256 of the node's binary PeerID.
     function validateNode(bytes32 nodeId) external;
 
     /// @notice Deactivates a Pending or Validated node.
-    /// @dev Only the node's operator, whether or not it is still whitelisted, or DEFAULT_ADMIN_ROLE. Reverts
-    /// with {UnknownNode}, {InvalidStatus} or {NotNodeOperator}. Emits {NodeDeactivated}.
+    /// @dev Only the node's operator, whether or not it is still whitelisted, or DEFAULT_ADMIN_ROLE. Reverts, in
+    /// this order, with {UnknownNode}, {NotNodeOperator} or {InvalidStatus}. Emits {NodeDeactivated}.
     /// @param nodeId keccak256 of the node's binary PeerID.
     function deactivateNode(bytes32 nodeId) external;
 
-    /// @notice A node's record. All fields are zero for an unknown id.
+    /// @notice A node's record. All fields are zero for an unknown id. The PeerID isn't stored; it is in
+    /// {NodeRegistered}.
     function nodeOf(bytes32 nodeId) external view returns (Node memory);
 
     /// @notice Whether a node counts for payouts now: Validated, and its operator holds OPERATOR_ROLE.
