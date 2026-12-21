@@ -84,7 +84,7 @@ Design rules:
 | --- | --- | --- | --- |
 | `ClientToken` | ERC-1155. Id 1 `CLIENT_TOKEN` (paid access, expires); id 2 `BETA_TESTER_BADGE` (reserved). Only the Safe can transfer. `isValid(account, id)` | UUPS | Core MVP (id 2 in Phase 2) |
 | `PaymentPool` | `payForAccess(units, maxPayment, referrer)`; splits USDC 70% Network Pool / 30% Builder Pool; one Merkle root per pool; cumulative claims with `claim` or, across pools, `claimMany`; `fundPool`; pause | UUPS | Core MVP |
-| `SkypierVPN` | Operator whitelist, `registerNode(peerId, referrer)`, one operator per PeerID, validation by someone other than the operator, `deactivateNode`, `isOperational` | UUPS | Core MVP |
+| `SkypierVPN` | Operator whitelist (`OPERATOR_ROLE`); `registerNode(peerId, referrer, pubKeyY, nodeSignature)`: 39-byte secp256k1 PeerIDs only, the node's own key signs EIP-712 `RegisterNode(operator, peerId)`; one operator per PeerID for life; validation by someone other than the operator, while the operator is whitelisted; `deactivateNode` by the operator or the Safe; `isOperational`, `isOperatorActive` | UUPS | Core MVP |
 | `ValidatorEscrow` | USDC stake per node and per validator, 14-day unbonding (7–30 day bounds), slashing to the treasury | UUPS | Pre-mainnet |
 | `HumanResources` | Staff records (level 1.000–6.999, work class, job family, start and departure dates, departure type), base rate, approval tiers, `offboard` | UUPS | Pre-mainnet |
 | `SkypierToken` | $SKP: ERC-20 + Permit + Votes; minted only by an emissions contract; 5% yearly limit, 10% hard ceiling; 1,500,000 starting supply in the treasury | No | Pre-mainnet |
