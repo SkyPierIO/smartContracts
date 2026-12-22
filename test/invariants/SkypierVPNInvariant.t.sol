@@ -13,9 +13,9 @@ import {Roles} from "../../src/lib/Roles.sol";
 /// passing, among three operators (one of them also a validator), one staff validator and six node keys.
 /// @dev Every call's outcome is predicted from state read before it; an unexpected success or a revert with another
 /// error is counted in `unexpectedReverts`. A second model of the registry is built only from the events each call
-/// emits (SkypierVPN's four events plus RoleGranted and RoleRevoked), as the payout script will build it; the
-/// invariants check that it always matches the contract. Read state before `vm.prank`: a prank applies to the next
-/// call, view calls included.
+/// emits (SkypierVPN's four events plus RoleGranted and RoleRevoked) and the block time, as the payout script will
+/// build it; the invariants check that it always matches the contract, including how long each operator was active.
+/// Read state before `vm.prank`: a prank applies to the next call, view calls included.
 contract SkypierVPNHandler is Test {
     uint256 internal constant KEYS = 6;
 
@@ -36,6 +36,18 @@ contract SkypierVPNHandler is Test {
     mapping(address operator => bool whitelisted) public eventWhitelisted;
     mapping(address operator => uint256 count) public eventValidatedCount;
     mapping(address operator => address referrer) public eventReferrer;
+    mapping(address operator => uint256 count) public eventReferrerCount;
+    mapping(bytes32 nodeId => uint256 time) public eventRegisteredAt;
+    mapping(bytes32 nodeId => uint256 time) public eventValidatedAt;
+    mapping(bytes32 nodeId => uint256 time) public eventDeactivatedAt;
+    mapping(bytes32 nodeId => address validator) public eventValidator;
+    mapping(bytes32 nodeId => address nodeKey) public eventNodeKey;
+
+    // How long each operator was active: closed intervals from the events, and the contract's own answer sampled
+    // at every time step.
+    mapping(address operator => uint256 time) internal _activeSince;
+    mapping(address operator => uint256 secs) internal _closedActiveSeconds;
+    mapping(address operator => uint256 secs) public sampledActiveSeconds;
 
     uint256 public unexpectedReverts;
     uint256 public registrations;
@@ -65,7 +77,6 @@ contract SkypierVPNHandler is Test {
     // ------------------------------------------------------------------ actions
 
     function register(uint256 opSeed, uint256 keySeed, uint256 referrerSeed) external {
-        address op = operators[opSeed % operators.length];
         Vm.Wallet memory w = keys[keySeed % KEYS];
         address[5] memory referrers = [address(0), operators[0], operators[1], operators[2], stranger];
         address referrer = referrers[referrerSeed % referrers.length];
@@ -73,6 +84,9 @@ contract SkypierVPNHandler is Test {
         bytes32 nodeId = keccak256(peerId);
 
         ISkypierVPN.Node memory node = vpn.nodeOf(nodeId);
+        // Half the calls for a taken PeerID come from its operator, so that re-registrations happen often.
+        bool byOwner = node.operator != address(0) && opSeed % 2 == 0;
+        address op = byOwner ? node.operator : operators[opSeed % operators.length];
         bytes memory expected;
         if (!vpn.hasRole(Roles.OPERATOR_ROLE, op)) {
             expected = abi.encodeWithSelector(ISkypierVPN.NotWhitelisted.selector, op);
@@ -103,7 +117,7 @@ contract SkypierVPNHandler is Test {
     }
 
     function validate(uint256 callerSeed, uint256 keySeed) external {
-        address[3] memory callers = [val, operators[2], stranger];
+        address[4] memory callers = [val, val, operators[2], stranger];
         address caller = callers[callerSeed % callers.length];
         bytes32 nodeId = keccak256(peerIdOf(keySeed));
 
@@ -161,20 +175,26 @@ contract SkypierVPNHandler is Test {
         }
     }
 
-    /// @dev The Safe grants or revokes OPERATOR_ROLE; granting a held role or revoking a missing one changes nothing.
+    /// @dev The Safe grants or revokes OPERATOR_ROLE, or the operator renounces it. Granting a held role or giving up
+    /// a missing one changes nothing. Six calls in eight grant, so operators are whitelisted most of the time.
     function setOperator(uint256 opSeed, uint256 grantSeed) external {
         address op = operators[opSeed % operators.length];
-        bool grant = grantSeed % 4 != 0; // revoke one time in four, so operators are whitelisted most of the time
+        uint256 choice = grantSeed % 8;
         vm.recordLogs();
-        vm.prank(safe);
-        if (grant) vpn.grantRole(Roles.OPERATOR_ROLE, op);
-        else vpn.revokeRole(Roles.OPERATOR_ROLE, op);
+        vm.prank(choice == 1 ? op : safe);
+        if (choice == 0) vpn.revokeRole(Roles.OPERATOR_ROLE, op);
+        else if (choice == 1) vpn.renounceRole(Roles.OPERATOR_ROLE, op);
+        else vpn.grantRole(Roles.OPERATOR_ROLE, op);
         roleChanges++;
         _applyLogs();
     }
 
     function warp(uint256 secs) external {
-        vm.warp(block.timestamp + bound(secs, 1, 30 days));
+        secs = bound(secs, 1, 30 days);
+        for (uint256 i; i < operators.length; ++i) {
+            if (vpn.isOperatorActive(operators[i])) sampledActiveSeconds[operators[i]] += secs;
+        }
+        vm.warp(block.timestamp + secs);
     }
 
     // ------------------------------------------------------------------ the event model
@@ -188,30 +208,61 @@ contract SkypierVPNHandler is Test {
             bytes32 topic = log.topics[0];
             if (topic == ISkypierVPN.NodeRegistered.selector) {
                 bytes32 nodeId = log.topics[1];
-                (bytes memory peerId,) = abi.decode(log.data, (bytes, address));
+                (bytes memory peerId, address nodeKey) = abi.decode(log.data, (bytes, address));
                 if (keccak256(peerId) != nodeId) unexpectedReverts++; // the event must carry the PeerID
                 eventOperator[nodeId] = _addr(log.topics[2]);
                 eventStatus[nodeId] = ISkypierVPN.NodeStatus.Pending;
+                eventNodeKey[nodeId] = nodeKey;
+                eventRegisteredAt[nodeId] = block.timestamp;
+                eventValidatedAt[nodeId] = 0;
+                eventValidator[nodeId] = address(0);
             } else if (topic == ISkypierVPN.NodeValidated.selector) {
-                eventStatus[log.topics[1]] = ISkypierVPN.NodeStatus.Validated;
-                eventValidatedCount[_addr(log.topics[2])]++;
+                bytes32 nodeId = log.topics[1];
+                address operator = _addr(log.topics[2]);
+                eventStatus[nodeId] = ISkypierVPN.NodeStatus.Validated;
+                eventValidatedAt[nodeId] = block.timestamp;
+                eventValidator[nodeId] = _addr(log.topics[3]);
+                eventValidatedCount[operator]++;
+                _trackActivity(operator);
             } else if (topic == ISkypierVPN.NodeDeactivated.selector) {
                 bytes32 nodeId = log.topics[1];
-                if (eventStatus[nodeId] == ISkypierVPN.NodeStatus.Validated) {
-                    eventValidatedCount[_addr(log.topics[2])]--;
-                }
+                address operator = _addr(log.topics[2]);
+                if (eventStatus[nodeId] == ISkypierVPN.NodeStatus.Validated) eventValidatedCount[operator]--;
                 eventStatus[nodeId] = ISkypierVPN.NodeStatus.Deactivated;
+                eventDeactivatedAt[nodeId] = block.timestamp;
+                _trackActivity(operator);
             } else if (topic == ISkypierVPN.OperatorReferrerRecorded.selector) {
                 eventReferrer[_addr(log.topics[1])] = _addr(log.topics[2]);
+                eventReferrerCount[_addr(log.topics[1])]++;
             } else if (topic == IAccessControl.RoleGranted.selector && log.topics[1] == Roles.OPERATOR_ROLE) {
                 eventWhitelisted[_addr(log.topics[2])] = true;
+                _trackActivity(_addr(log.topics[2]));
             } else if (topic == IAccessControl.RoleRevoked.selector && log.topics[1] == Roles.OPERATOR_ROLE) {
                 eventWhitelisted[_addr(log.topics[2])] = false;
+                _trackActivity(_addr(log.topics[2]));
             }
         }
     }
 
-    function eventActive(address op) external view returns (bool) {
+    /// @dev Opens or closes the operator's active interval after an event that can change whether it is active.
+    function _trackActivity(address op) internal {
+        bool active = eventActive(op);
+        uint256 since = _activeSince[op];
+        if (active && since == 0) {
+            _activeSince[op] = block.timestamp;
+        } else if (!active && since != 0) {
+            _closedActiveSeconds[op] += block.timestamp - since;
+            _activeSince[op] = 0;
+        }
+    }
+
+    /// @dev Seconds the operator has been active so far, from the events alone.
+    function eventActiveSeconds(address op) external view returns (uint256) {
+        uint256 since = _activeSince[op];
+        return _closedActiveSeconds[op] + (since == 0 ? 0 : block.timestamp - since);
+    }
+
+    function eventActive(address op) public view returns (bool) {
         return eventWhitelisted[op] && eventValidatedCount[op] != 0;
     }
 
@@ -271,11 +322,20 @@ contract SkypierVPNHandlerTest is Test {
         handler.validate(0, 0);
         assertEq(handler.validations(), 1);
         assertTrue(handler.eventActive(op));
-        handler.setOperator(0, 0); // revoke
+        handler.warp(100);
+        handler.setOperator(0, 0); // revoked by the Safe
         assertFalse(vpn.isOperatorActive(op));
         assertFalse(handler.eventActive(op));
-        handler.setOperator(0, 1); // grant
+        handler.warp(1000); // not counted
+        handler.setOperator(0, 2); // granted: active again without a new NodeValidated
         assertTrue(vpn.isOperatorActive(op));
+        handler.warp(20);
+        assertEq(handler.eventActiveSeconds(op), 120);
+        assertEq(handler.sampledActiveSeconds(op), 120);
+        handler.setOperator(0, 1); // renounced by the operator
+        assertFalse(vpn.isOperatorActive(op));
+        assertFalse(handler.eventActive(op));
+        handler.setOperator(0, 2);
         handler.deactivate(0, 0); // by the operator
         assertEq(handler.deactivations(), 1);
         handler.register(0, 0, 0);
@@ -357,9 +417,9 @@ contract SkypierVPNInvariantTest is Test {
         }
     }
 
-    /// @dev The events alone rebuild every node's operator and status, every operator's whitelist status, count
-    /// and referrer, and so whether each node is operational and each operator active: what the payout script
-    /// needs to count days active.
+    /// @dev The events and their block times alone rebuild every node's full record, every operator's whitelist
+    /// status, count and referrer (recorded at most once), and so whether each node is operational and each operator
+    /// active: what the payout script needs.
     function invariant_EventsRebuildRegistry() public view {
         for (uint256 k; k < handler.keyCount(); ++k) {
             bytes32 nodeId = keccak256(handler.peerIdOf(k));
@@ -367,13 +427,28 @@ contract SkypierVPNInvariantTest is Test {
             assertEq(handler.eventOperator(nodeId), node.operator);
             assertEq(uint8(handler.eventStatus(nodeId)), uint8(node.status));
             assertEq(handler.eventOperational(nodeId), vpn.isOperational(nodeId));
+            assertEq(handler.eventNodeKey(nodeId), node.nodeKey);
+            assertEq(handler.eventRegisteredAt(nodeId), node.registeredAt);
+            assertEq(handler.eventValidatedAt(nodeId), node.validatedAt);
+            assertEq(handler.eventValidator(nodeId), node.validator);
+            assertEq(handler.eventDeactivatedAt(nodeId), node.deactivatedAt);
         }
         for (uint256 o; o < 3; ++o) {
             address op = handler.operatorAt(o);
             assertEq(handler.eventWhitelisted(op), vpn.hasRole(Roles.OPERATOR_ROLE, op));
             assertEq(handler.eventValidatedCount(op), vpn.validatedNodeCount(op));
             assertEq(handler.eventReferrer(op), vpn.operatorReferrerOf(op));
+            assertEq(handler.eventReferrerCount(op), vpn.operatorReferrerOf(op) == address(0) ? 0 : 1);
             assertEq(handler.eventActive(op), vpn.isOperatorActive(op));
+        }
+    }
+
+    /// @dev The time each operator was active, built from the events' intervals, equals the contract's own
+    /// isOperatorActive sampled over every time step: the quantity payouts are pro-rated by.
+    function invariant_EventsRebuildActiveTime() public view {
+        for (uint256 o; o < 3; ++o) {
+            address op = handler.operatorAt(o);
+            assertEq(handler.eventActiveSeconds(op), handler.sampledActiveSeconds(op));
         }
     }
 

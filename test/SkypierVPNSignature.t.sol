@@ -294,14 +294,43 @@ contract SkypierVPNSignatureTest is SkypierVPNTestBase {
         _expectRegisterRevert(alice, ed, _y(nodeA), _sign(nodeA, alice), ISkypierVPN.InvalidPeerId.selector);
     }
 
-    /// @dev The compressed-key prefix must be 0x02 or 0x03; an uncompressed marker (0x04) or 0x00 is refused.
-    function test_RegisterNode_RevertsOnBadKeyPrefix() public {
-        uint8[3] memory prefixes = [uint8(0x00), uint8(0x04), uint8(0x01)];
-        for (uint256 i = 0; i < prefixes.length; i++) {
-            bytes memory peerId = _peerId(nodeA);
-            peerId[6] = bytes1(prefixes[i]);
-            _expectRegisterRevert(alice, peerId, _y(nodeA), _sign(nodeA, alice), ISkypierVPN.InvalidPeerId.selector);
+    /// @dev The compressed-key prefix must be 0x02 or 0x03: all 254 other values are refused. That includes SEC 1's
+    /// uncompressed (0x04) and hybrid (0x06, 0x07) markers; accepting a hybrid one would give the same key a second
+    /// node id.
+    function test_RegisterNode_RevertsOnEveryOtherKeyPrefix() public {
+        bytes memory peerId = _peerId(nodeA);
+        bytes memory sig = _sign(nodeA, alice);
+        for (uint256 prefix = 0; prefix < 256; prefix++) {
+            if (prefix == 0x02 || prefix == 0x03) continue;
+            peerId[6] = bytes1(uint8(prefix));
+            _expectRegisterRevert(alice, peerId, _y(nodeA), sig, ISkypierVPN.InvalidPeerId.selector);
         }
+    }
+
+    // ---------------------------------------------------------------- order of the checks (ISkypierVPN.registerNode)
+
+    /// @dev 1. The whitelist, even when every argument is bad.
+    function test_RegisterNode_WhitelistCheckedFirst() public {
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(ISkypierVPN.NotWhitelisted.selector, stranger));
+        vpn.registerNode("", stranger, bytes32(0), "");
+    }
+
+    /// @dev 2. The PeerID before the key: a bad prefix with a y that isn't below p.
+    function test_RegisterNode_PeerIdCheckedBeforeKey() public {
+        bytes memory peerId = _peerId(nodeA);
+        peerId[0] = 0x12;
+        _expectRegisterRevert(alice, peerId, bytes32(P), "", ISkypierVPN.InvalidPeerId.selector);
+    }
+
+    /// @dev 3. The signature before ownership and status: a caller without the node key's consent gets that
+    /// error whether the PeerID is another operator's or its own.
+    function test_RegisterNode_SignatureCheckedBeforeOwnershipAndStatus() public {
+        _register(alice, nodeA);
+        bytes memory peerId = _peerId(nodeA);
+        bytes4 invalidSignature = ISkypierVPN.InvalidNodeSignature.selector;
+        _expectRegisterRevert(bob, peerId, _y(nodeA), new bytes(65), invalidSignature);
+        _expectRegisterRevert(alice, peerId, _y(nodeA), new bytes(65), invalidSignature);
     }
 
     /// @dev Flipping 0x02 and 0x03 names the other point with the same x: its parity no longer matches y.

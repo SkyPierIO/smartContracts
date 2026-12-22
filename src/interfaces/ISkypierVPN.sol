@@ -59,9 +59,9 @@ interface ISkypierVPN {
     /// @param operator The operator that registered it; never changes.
     /// @param status Where the node is in its lifecycle.
     /// @param registeredAt When it was last registered.
-    /// @param validatedAt When it was last validated; 0 while Pending.
+    /// @param validatedAt When it was last validated; 0 while Pending, and once a Pending node is deactivated.
     /// @param deactivatedAt When it was last deactivated; 0 if it never was.
-    /// @param validator Who last validated it; zero while Pending.
+    /// @param validator Who last validated it; zero while Pending, and once a Pending node is deactivated.
     /// @param nodeKey The Ethereum-style address of the node's secp256k1 key; set at registration, never changes.
     struct Node {
         address operator;

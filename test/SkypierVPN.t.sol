@@ -299,6 +299,20 @@ contract SkypierVPNTest is SkypierVPNTestBase {
         assertEq(vpn.operatorReferrerOf(alice), address(0));
     }
 
+    /// @dev Naming the recorded referrer again emits no second event, for a new node, a re-registered one, or after
+    /// the role was revoked and granted again.
+    function test_RegisterNode_SameReferrerAgainEmitsNothing() public {
+        bytes32 nodeId = _register(alice, nodeA, bob);
+        vm.recordLogs();
+        _register(alice, nodeB, bob);
+        _deactivate(alice, nodeId);
+        _revokeOperator(alice);
+        _grantOperator(alice);
+        _register(alice, nodeA, bob);
+        _assertNoReferrerEvent(vm.getRecordedLogs());
+        assertEq(vpn.operatorReferrerOf(alice), bob);
+    }
+
     /// @dev Re-registering a deactivated node is not a first registration either.
     function test_RegisterNode_ReRegistrationDoesNotRecordReferrer() public {
         bytes32 nodeId = _register(alice, nodeA);
@@ -393,6 +407,26 @@ contract SkypierVPNTest is SkypierVPNTestBase {
         vpn.validateNode(nodeId);
     }
 
+    /// @dev The check reads roles when validating: gaining VALIDATOR_ROLE after registering doesn't help.
+    function test_ValidateNode_RevertsWhenOperatorBecomesValidatorLater() public {
+        bytes32 nodeId = _register(alice, nodeA);
+        vm.prank(safe);
+        vpn.grantRole(Roles.VALIDATOR_ROLE, alice);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ISkypierVPN.SelfValidation.selector, nodeId));
+        vpn.validateNode(nodeId);
+    }
+
+    /// @dev Renouncing the role while a node is Pending stops its validation, as a revocation does.
+    function test_ValidateNode_RevertsAfterOperatorRenounced() public {
+        bytes32 nodeId = _register(alice, nodeA);
+        vm.prank(alice);
+        vpn.renounceRole(Roles.OPERATOR_ROLE, alice);
+        vm.prank(val);
+        vm.expectRevert(abi.encodeWithSelector(ISkypierVPN.NotWhitelisted.selector, alice));
+        vpn.validateNode(nodeId);
+    }
+
     /// @dev The same wallet can still validate another operator's node.
     function test_ValidateNode_OperatorValidatorValidatesOthersNode() public {
         vm.prank(safe);
@@ -464,6 +498,39 @@ contract SkypierVPNTest is SkypierVPNTestBase {
         assertEq(uint8(_status(pending)), uint8(ISkypierVPN.NodeStatus.Deactivated));
         assertEq(vpn.validatedNodeCount(alice), 1);
         assertTrue(vpn.isOperatorActive(alice));
+    }
+
+    /// @dev Timestamps over two cycles: a Validated node keeps validatedAt and validator once deactivated;
+    /// re-registering clears them for good, so they stay zero if the node is then deactivated while Pending;
+    /// deactivatedAt is always the latest deactivation.
+    function test_DeactivateNode_TimestampsOverTwoCycles() public {
+        bytes32 nodeId = _register(alice, nodeA);
+        vm.warp(T0 + 20);
+        _validate(nodeId);
+        vm.warp(T0 + 30);
+        _deactivate(alice, nodeId);
+        ISkypierVPN.Node memory node = vpn.nodeOf(nodeId);
+        assertEq(node.validatedAt, T0 + 20);
+        assertEq(node.validator, val);
+        assertEq(node.deactivatedAt, T0 + 30);
+
+        vm.warp(T0 + 40);
+        _register(alice, nodeA);
+        vm.warp(T0 + 50);
+        _deactivate(safe, nodeId);
+        node = vpn.nodeOf(nodeId);
+        assertEq(node.registeredAt, T0 + 40);
+        assertEq(node.validatedAt, 0);
+        assertEq(node.validator, address(0));
+        assertEq(node.deactivatedAt, T0 + 50);
+    }
+
+    /// @dev A node deactivated while Pending, and never validated, still records when.
+    function test_DeactivateNode_PendingRecordsTime() public {
+        bytes32 nodeId = _register(alice, nodeA);
+        vm.warp(T0 + 60);
+        _deactivate(alice, nodeId);
+        assertEq(vpn.nodeOf(nodeId).deactivatedAt, T0 + 60);
     }
 
     /// @dev The operator can deactivate its node after losing the role.
@@ -557,6 +624,19 @@ contract SkypierVPNTest is SkypierVPNTestBase {
         vpn.renounceRole(Roles.OPERATOR_ROLE, alice);
         assertFalse(vpn.isOperational(a));
         assertFalse(vpn.isOperatorActive(alice));
+    }
+
+    /// @dev The Safe is an ordinary operator if it holds the role: revoking it stops the Safe's nodes too.
+    function test_IsOperational_SafeAsOperator() public {
+        _grantOperator(safe);
+        bytes32 nodeId = _live(safe, nodeA);
+        assertTrue(vpn.isOperational(nodeId));
+        assertTrue(vpn.isOperatorActive(safe));
+        _revokeOperator(safe);
+        assertFalse(vpn.isOperational(nodeId));
+        assertFalse(vpn.isOperatorActive(safe));
+        _deactivate(safe, nodeId);
+        assertEq(vpn.validatedNodeCount(safe), 0);
     }
 
     function test_IsOperational_FalseForUnknownPendingAndDeactivated() public {
