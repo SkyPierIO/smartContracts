@@ -122,6 +122,10 @@ contract InterfacesTest is Test {
         assertEq(ISkypierVPN.deactivateNode.selector, bytes4(keccak256("deactivateNode(bytes32)")));
         assertEq(ISkypierVPN.isOperational.selector, bytes4(keccak256("isOperational(bytes32)")));
         assertEq(ISkypierVPN.isOperatorActive.selector, bytes4(keccak256("isOperatorActive(address)")));
+        assertEq(ISkypierVPN.nodeOf.selector, bytes4(keccak256("nodeOf(bytes32)")));
+        assertEq(ISkypierVPN.validatedNodeCount.selector, bytes4(keccak256("validatedNodeCount(address)")));
+        assertEq(ISkypierVPN.operatorReferrerOf.selector, bytes4(keccak256("operatorReferrerOf(address)")));
+        assertEq(ISkypierVPN.nodeIdOf.selector, bytes4(keccak256("nodeIdOf(bytes)")));
     }
 
     function test_SkypierVPNEvents() public pure {
