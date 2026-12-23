@@ -6,18 +6,18 @@ A separate Python program recalculates everything with a second method. **Don't 
 
 The rules are in the Skypier spec in Notion (§2, §4 and §6). If this page and the spec disagree, the spec wins.
 
-> **Pay data is private.** Real payroll files, dormancy lists and everything the script writes belong in the private repo. The files in `examples/` are made up.
+> **Pay data is private.** Real payroll files, dormancy lists and everything the script writes belong in the private repo, cloned **next to** this one, not inside it. The script refuses pay data inside this repo, because one `git add .` would publish it. The files in `examples/` are made up.
 
 ## Run it
 
-You need Node 22.18 or later, Python 3 (tested with 3.13), and an RPC address for the chain.
+You need Node 22.18 or later, Python 3 (tested with 3.11 to 3.13), and an RPC address for the chain.
 
 ```bash
 cd payout
 npm ci
 
 RPC_URL=https://... node src/main.ts \
-  --config config.json --payroll payroll.json --dormancy dormancy.json \
+  --config config.json --payroll ../../private/payroll.json --dormancy ../../private/dormancy.json \
   --period 3 --previous ../../private/period-2 --out ../../private/period-3
 
 python3 check/recalculate.py ../../private/period-3
@@ -35,7 +35,7 @@ Then:
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
 3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
-4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If a value was copied wrong, it says that what is on-chain isn't what the folder says. Post that folder's values again.
+4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If money arrived between your run and the posting, it says "The previous folder was posted right" and gives new roots: post those too, or leave the difference to the next payout. If a value was copied wrong or a root is missing, it says that what is on-chain isn't what the folder says. Post that folder's values again.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
 6. Commit the posted folder to the private repo. The next payout needs it.
 
@@ -130,6 +130,7 @@ Where the spec leaves a detail open, the script does this:
 
 - **Testnet only.** It refuses every chain except Base Sepolia and a local one. For mainnet, the script must first check the Safe's signature on the files.
 - **An RPC can lose events without an error.** The script notices when the contracts still show the difference. They don't keep everything: a validation from before a node's last registration, and older roots, are gone. Losing one of those can change someone's pay. That is why the second admin must use another provider. In a period that was already paid, the report also shows it as a changed past amount.
+- **Reading gets slower as events add up.** Every block with an event costs one request, on every run: about 13 minutes for 10,000 blocks at 80 ms each. Anyone can add such events cheaply with `fundPool`. That can delay a payout, but not change or stop it. Solve this before mainnet.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
 - **A claim file gives a small hint about someone else.** Its proof can hold a hash of one other account's lifetime amount. Someone who knows that wallet can find the amount by trying numbers. Claims are public anyway, so this only matters for amounts not claimed yet.
 - **Network Pool leftovers and top-ups** are never shared out in the MVP.

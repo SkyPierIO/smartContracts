@@ -9,7 +9,7 @@ import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
 import type { Config } from "./files.ts";
 import { loweredList } from "./pause.ts";
-import type { BuilderTopUp, Payout } from "./payout.ts";
+import type { BuilderTopUp, Payout, PeriodResult } from "./payout.ts";
 import type { Changes } from "./previous.ts";
 import type { PoolTree } from "./tree.ts";
 
@@ -152,11 +152,7 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
           "a period.",
       );
     }
-    const expected = changes?.toPost[name];
-    if (
-      changes !== undefined &&
-      (expected?.root !== root?.root || expected?.total !== root?.total || expected?.periodEnd !== root?.periodEnd)
-    ) {
+    if (changes !== undefined && !sameRoot(changes.toPost[name], root)) {
       const onChain = root && `root ${root.root}, totalCumulative ${root.total}, periodEnd ${root.periodEnd}`;
       found.push(
         `${TITLES[name]}: what is posted on-chain (${onChain ?? "nothing"}) isn't what the previous payout folder ` +
@@ -206,7 +202,7 @@ function addMoney(name: PoolName, amount: bigint): string {
   );
 }
 
-function toPostAndAfter({ payout, posted, claimFiles }: ReportInput): string[] {
+function toPostAndAfter({ period, payout, posted, changes, claimFiles }: ReportInput): string[] {
   const done = POOL_NAMES.filter((name) => isPosted(payout.pools[name].tree, posted[name]));
   const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
   const pools = POOL_NAMES.map((name) =>
@@ -222,7 +218,20 @@ function toPostAndAfter({ payout, posted, claimFiles }: ReportInput): string[] {
         "privately. Never send anyone `result.json`, this report or someone else's file.",
     ];
   }
+  // Money or a corrected file can arrive after the run whose roots were posted. That posting is still right.
+  const previousIsRight =
+    changes !== undefined &&
+    changes.coveredThrough >= period &&
+    POOL_NAMES.some((name) => posted[name] !== undefined) &&
+    POOL_NAMES.every((name) => sameRoot(changes.toPost[name], posted[name]));
   return [
+    ...(previousIsRight
+      ? [
+          "**The previous folder was posted right**, so its claim files can be sent. Since then, amounts have changed: " +
+            'see "Changes since the previous payout". The roots below are new.' +
+            (changes.lowered.length > 0 ? "" : " You can post them now, or leave it: the next payout adds the difference."),
+        ]
+      : []),
     ...pools,
     "## After posting",
     list([
@@ -241,6 +250,10 @@ function isPosted(tree: PoolTree | undefined, root: PostedRoot | undefined): boo
     tree.totalCumulative === root.total &&
     tree.periodEnd === root.periodEnd
   );
+}
+
+function sameRoot(expected: PostedRoot | undefined, root: PostedRoot | undefined): boolean {
+  return expected?.root === root?.root && expected?.total === root?.total && expected?.periodEnd === root?.periodEnd;
 }
 
 function toPost(name: PoolName, payout: Payout): string {
@@ -275,10 +288,13 @@ function overpaid(payout: Payout): string {
   return table(["Pool", "Account", "Claimed", "Earned", "Still to recover"], rows, "None.");
 }
 
-function periodSections({ period, payout }: ReportInput): string[] {
-  const current = payout.periods.at(-1);
-  if (current === undefined) return [];
-  const { network, builder } = current;
+/** The period being paid, and earlier ones the previous payout didn't cover: no report has shown those amounts yet. */
+function periodSections({ period, payout, changes }: ReportInput): string[] {
+  const from = Math.min(period, (changes?.coveredThrough ?? 0) + 1);
+  return payout.periods.filter((p) => p.period >= from).flatMap(periodSection);
+}
+
+function periodSection({ period, network, builder }: PeriodResult): string[] {
   return [
     `## Network Pool, period ${period}`,
     `Income: ${usdc(network.income)} USDC, shared by ${network.accounts.length} operator account(s).`,

@@ -6,7 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { BaseError, createPublicClient, http } from "viem";
@@ -38,7 +38,9 @@ async function main(): Promise<void> {
   });
   const rpcUrl = process.env.RPC_URL;
   if (rpcUrl === undefined || rpcUrl === "") throw new Error("set RPC_URL to the RPC address of the chain");
-  const out = required(values.out, "--out");
+  // Checked here, because viem's own message would show the address, and with it any key.
+  if (!/^https?:\/\//.test(rpcUrl) || !URL.canParse(rpcUrl)) throw new Error("RPC_URL must start with https://");
+  const out = outsideRepo(required(values.out, "--out"), "--out");
   const period = Number(required(values.period, "--period"));
   if (!Number.isSafeInteger(period) || period < 1) throw new Error("--period must be a whole number, 1 or more");
 
@@ -47,13 +49,13 @@ async function main(): Promise<void> {
   if (!existsSync(dirname(out))) throw new Error(`--out: the folder ${dirname(out)} doesn't exist`);
 
   const configText = readFileSync(required(values.config, "--config"), "utf8");
-  const payrollText = readFileSync(required(values.payroll, "--payroll"), "utf8");
-  const dormancyText = readFileSync(required(values.dormancy, "--dormancy"), "utf8");
+  const payrollText = readFileSync(outsideRepo(required(values.payroll, "--payroll"), "--payroll"), "utf8");
+  const dormancyText = readFileSync(outsideRepo(required(values.dormancy, "--dormancy"), "--dormancy"), "utf8");
   const config = parseConfig(configText);
   const calendar = new Calendar(config.period1Start);
   const payroll = parsePayroll(payrollText, calendar);
   const dormancy = parseDormancy(dormancyText);
-  const previous = values.previous === undefined ? undefined : readPrevious(values.previous);
+  const previous = values.previous === undefined ? undefined : readPrevious(outsideRepo(values.previous, "--previous"));
 
   if (previous !== undefined) sameDeployment(parseConfig(previous.config), config);
 
@@ -125,6 +127,15 @@ function notOlderThan(posted: Record<PoolName, PostedRoot | undefined>, calendar
           : `That period end was typed too late. The payout of period ${latest + 1} replaces it`),
     );
   }
+}
+
+const REPO = join(import.meta.dirname, "../..");
+
+/** This repo is public. Pay data inside it is one `git add .` away from being published. */
+function outsideRepo(path: string, name: string): string {
+  const fromRepo = relative(REPO, resolve(path));
+  if (isAbsolute(fromRepo) || fromRepo.split(sep)[0] === "..") return path;
+  throw new Error(`${name}: ${path} is inside the public repo. Pay data belongs in the private repo, in another folder`);
 }
 
 function required(value: string | undefined, name: string): string {

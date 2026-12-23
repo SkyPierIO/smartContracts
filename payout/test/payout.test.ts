@@ -400,6 +400,52 @@ test("the report stops the admin when someone is gone from the payroll file", ()
   assert.doesNotMatch(warnings(reportInput(1, builderPay, moved, [{ account: BEN }])).join("\n"), /Stop:/);
 });
 
+test("money arrives between the run and the posting: the report says the posting was right", () => {
+  // The pool has 1,000. Someone adds 0.01 after the run, just before its root is posted, so it counts for period 1.
+  const people = [{ account: ANA }];
+  const files = { config: "{}", payroll: payrollText(people), dormancy: dormancyText([]) };
+  const paid = payment(at(1, 2), 0n, USDC(1_000));
+  const before = run(1, [paid], { people });
+  const { root, totalCumulative: total, periodEnd } = before.pools.builder.tree as PoolTree;
+  const cent = topUp(at(2, 1, 100), "builder", 10_000n);
+  const payout = run(1, [paid, cent, posted(at(2, 1, 200), "builder", 1, total)], { people });
+  assert.equal(payout.pools.builder.total, USDC(1_000) + 10_000n);
+  const report = (onChain: PostedRoot | undefined, now = payout, period = 1) => {
+    const changes = changesSince({ result: asJson(before), ...files }, now, files);
+    return writeReport({ ...reportInput(1, [paid], people), period, payout: now, changes, posted: { network: undefined, builder: onChain } });
+  };
+  const right = { root, total, periodEnd };
+  assert.match(report(right), /previous folder was posted right\*\*, so its claim files can be sent.* leave it: the next payout adds the/);
+  // Not if a value was wrong, if nothing is on-chain, or for the next period's payout.
+  assert.doesNotMatch(report({ ...right, total: total - 1n }), /posted right\*\*/);
+  assert.doesNotMatch(report(undefined), /posted right\*\*/);
+  assert.doesNotMatch(report(right, run(2, [paid, cent], { people }), 2), /posted right\*\*/);
+  // Nor if the previous run had nothing to post, and a corrected file now gives someone pay.
+  const nothing = { ...files, result: asJson(run(1, [paid])) };
+  const first = { ...reportInput(1, [paid], people), payout: before, changes: changesSince(nothing, before, files) };
+  assert.doesNotMatch(writeReport({ ...first, posted: { network: undefined, builder: undefined } }), /posted right\*\*/);
+  // Leaving it is no option if someone's amount goes down: the old root would keep paying it.
+  const lower = report(right, run(1, [payment(at(1, 2), 0n, USDC(900))], { people }));
+  assert.match(lower, /posted right\*\*/);
+  assert.doesNotMatch(lower, /leave it/);
+});
+
+test("the report shows everyone's amounts for each period the previous payout didn't cover", () => {
+  const events = [1, 2, 3].map((period) => payment(at(period, 2), 0n, USDC(2_000)));
+  const people = [{ account: ANA }];
+  const files = { config: "{}", payroll: payrollText(people), dormancy: dormancyText([]) };
+  const now = run(3, events, { people });
+  const shown = (previousPeriod: number | undefined) => {
+    const previous = previousPeriod && { result: asJson(run(previousPeriod, events, { people })), ...files };
+    const input = { ...reportInput(3, events, people), changes: previous ? changesSince(previous, now, files) : undefined };
+    return [...writeReport(input).matchAll(/## Builder Pool, period (\d)/g)].map((m) => Number(m[1]));
+  };
+  assert.deepEqual(shown(3), [3]); // A correction
+  assert.deepEqual(shown(2), [3]);
+  assert.deepEqual(shown(1), [2, 3]); // Period 2's payday was skipped.
+  assert.deepEqual(shown(undefined), [1, 2, 3]);
+});
+
 test("the report lists a changed setting", () => {
   const files = { payroll: payrollText([]), dormancy: dormancyText([]) };
   const payout = run(1, []);

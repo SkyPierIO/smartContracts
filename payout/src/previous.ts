@@ -1,7 +1,8 @@
 /** What changed since the previous payout, from the folder that payout wrote. */
 import { getAddress } from "viem";
-import type { Address } from "viem";
+import type { Address, Hex } from "viem";
 
+import type { PostedRoot } from "./chain.ts";
 import type { PoolName } from "./events.ts";
 import type { Payout } from "./payout.ts";
 
@@ -10,7 +11,7 @@ export type Previous = { result: string; config: string; payroll: string; dorman
 
 /** The parts of an earlier result.json this script reads. Amounts are text there. */
 type EarlierResult = {
-  pools: Record<PoolName, { tree?: { root: string; totalCumulative: string; periodEnd: number }; accounts: { account: Address; cumulative: string }[] }>;
+  pools: Record<PoolName, { tree?: { root: Hex; totalCumulative: string; periodEnd: number }; accounts: { account: Address; cumulative: string }[] }>;
   periods: {
     period: number;
     network: { accounts: { account: Address; share: string }[] };
@@ -27,8 +28,10 @@ type PayrollFile = {
 
 export type Changes = {
   /** What the previous payout said to post, to compare with what is on-chain. */
-  toPost: Record<PoolName, { root: string; total: bigint; periodEnd: number } | undefined>;
+  toPost: Record<PoolName, PostedRoot | undefined>;
   files: string[];
+  /** The last period the previous payout covered. */
+  coveredThrough: number;
   /** Every wallet in the previous payroll file. */
   staffAccounts: Address[];
   /** Amounts for periods that were already paid and are now different. */
@@ -54,6 +57,7 @@ export function changesSince(previous: Previous, payout: Payout, files: Omit<Pre
       ...payrollChanges(previous.payroll, files.payroll),
       ...dormancyChanges(previous.dormancy, files.dormancy),
     ],
+    coveredThrough: Math.max(...earlier.periods.map((p) => p.period)),
     staffAccounts: (JSON.parse(previous.payroll) as PayrollFile).people.flatMap((p) =>
       p.accounts.map((a) => getAddress(a.account)),
     ),

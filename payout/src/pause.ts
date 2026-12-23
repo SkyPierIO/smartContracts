@@ -22,7 +22,7 @@ export function whyPause(
       ? "A root is already on-chain but no `--previous` folder was given, so nobody can tell whether this payout " +
           "lowers an amount. Give the folder that was posted last."
       : `${TITLES[pool]}: the root on-chain (${root}) isn't the one in the \`--previous\` folder, so nobody can tell ` +
-          "whether this payout lowers an amount. If the root was copied wrong, post that folder's values again. If " +
+          "whether this payout lowers an amount. If the root was copied wrong or never posted, post that folder's values. If " +
           "this is the wrong folder, give the one that was posted last.";
   }
   if (changes !== undefined && changes.lowered.length > 0) return `This payout lowers ${loweredList(changes)}.`;

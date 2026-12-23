@@ -305,6 +305,26 @@ test("the command stops when it can't trust what it reads", async () => {
   }
 });
 
+test("pay data inside this public repo is refused, and an RPC address is never shown", () => {
+  const good = { "--config": join(folder, "config.json"), "--payroll": join(folder, "payroll.json"), "--dormancy": join(folder, "dormancy.json"), "--out": join(folder, "x"), "--period": "3" };
+  const start = (changes: Record<string, string>, url = RPC_URL) =>
+    spawnSync(process.execPath, ["src/main.ts", ...Object.entries({ ...good, ...changes }).flat()], { encoding: "utf8", env: { ...process.env, RPC_URL: url } }).stderr;
+  for (const [flag, path] of [
+    ["--payroll", "examples/payroll.example.json"],
+    ["--dormancy", "../dormancy.json"],
+    ["--previous", "period-2"],
+    ["--out", "../test/period-3"],
+  ] as const) {
+    assert.match(start({ [flag]: path }), new RegExp(`${flag}: .* is inside the public repo`));
+  }
+  for (const url of ["rpc.example.com/KEY", "wss://rpc.example.com/KEY", "https://"]) {
+    assert.equal(start({}, url), "Stopped: RPC_URL must start with https://\n");
+  }
+  const unreachable = start({}, "http://127.0.0.1:1/KEY");
+  assert.match(unreachable, /Stopped: HTTP request failed/);
+  assert.doesNotMatch(unreachable, /KEY/);
+});
+
 test("an RPC that loses one log never changes a payout unnoticed", async () => {
   // Period 3, after the first test's payments, claims, roots and a role given up. CAM runs a node on days 2 to 7. BEN is
   // approved again, and ANA's second node stops and starts.
