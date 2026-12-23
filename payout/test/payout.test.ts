@@ -9,7 +9,9 @@ import type { PostedRoot } from "../src/chain.ts";
 import { claimFiles } from "../src/claims.ts";
 import type { PayoutEvent } from "../src/events.ts";
 import { parseDormancy, parsePayroll } from "../src/files.ts";
+import { whyPause } from "../src/pause.ts";
 import { builderTopUp } from "../src/payout.ts";
+import type { Changes } from "../src/previous.ts";
 import { changesSince } from "../src/previous.ts";
 import type { ReportInput } from "../src/report.ts";
 import { usdc, warnings, writeReport } from "../src/report.ts";
@@ -239,6 +241,8 @@ function reportInput(period: number, events: PayoutEvent[], people: TestPerson[]
     payout,
     claimFiles: 3,
     posted: { network: undefined, builder: { root, total, periodEnd: calendar.endTime(period) } },
+    paused: false,
+    pauseFirst: undefined,
     topUp: topUpFor(period, events, people),
     staffAccounts: people.flatMap((p) => p.account ?? p.accounts?.map((a) => a.account as Address) ?? []),
     changes:
@@ -305,10 +309,47 @@ test("the report lists file changes, past amounts that changed, and who can stil
     "payroll, added",
     "dormancy list, added",
   ]);
-  const found = warnings(input).join("\n");
+  const found = warnings({ ...input, paused: true }).join("\n");
   assert.match(found, /already paid have changed/);
-  assert.match(found, /Pause PaymentPool/);
+  assert.match(found, /This payout lowers what \S+ can claim from the Builder Pool in all from 3,000\.000000 to 1,500\.000000\. It was calculated while PaymentPool was paused/);
+  assert.match(found, /unpause it in the same Safe transaction as the roots, after them/);
   assert.doesNotMatch(found, /isn't what the previous payout folder/);
+});
+
+test("a payout that lowers an amount, or could without anyone seeing it, needs a pause", () => {
+  const level = (level: string) => [{ account: ANA, level }];
+  const { posted, changes } = reportInput(1, builderPay, level("1.000"), level("1.000"));
+  assert.equal(whyPause(posted, changes), undefined);
+  const none = { network: undefined, builder: undefined };
+  // Nothing on-chain, so nobody can claim yet: the first payout, or a folder that was never posted.
+  assert.equal(whyPause(none, undefined), undefined);
+  assert.equal(whyPause(none, changes), undefined);
+
+  // ANA earns 1,440 at level 1.000 and gets the other 1,560 as a bonus either way, so only BEN's arrival lowers her.
+  const lower = reportInput(1, builderPay, [...level("1.000"), { account: BEN }], level("1.000"));
+  assert.match(whyPause(lower.posted, lower.changes) ?? "", /lowers what \S+ can claim .* from 3,000\.000000 to 1,500\.000000/);
+  // The next period pays her more than she loses, so whatever she claims in between is covered.
+  assert.equal(whyPause(posted, { ...lower.changes, lowered: [] } as Changes), undefined);
+
+  // Nobody can tell: no previous folder, or another root on-chain than the one in it. A wrong total alone is no reason.
+  assert.match(whyPause(posted, undefined) ?? "", /no `--previous` folder was given/);
+  const right = posted.builder as PostedRoot;
+  assert.match(whyPause({ ...none, builder: { ...right, root: node(5) } }, changes) ?? "", /Builder Pool: the root on-chain/);
+  assert.match(whyPause({ network: right, builder: right }, changes) ?? "", /Network Pool: the root on-chain/);
+  assert.equal(whyPause({ ...none, builder: { ...right, total: right.total + 1n } }, changes), undefined);
+});
+
+test("the report of a payout that needs a pause holds nothing to post, and names a deleted leaver first", () => {
+  const input = reportInput(1, builderPay, [{ account: ANA }], [{ account: ANA, level: "2.000" }, { account: BEN }]);
+  const refused = { ...input, pauseFirst: "Because." };
+  const found = warnings(refused);
+  assert.equal(found.length, 2);
+  assert.match(found[0] ?? "", /^\*\*Stop:/);
+  assert.match(found[1] ?? "", /^\*\*Post nothing yet\.\*\* Because\. Otherwise, first check .*pause PaymentPool/);
+  const text = writeReport(refused);
+  assert.match(text, /## What the Safe posts\n\n\*\*Nothing from this run\.\*\*\n\n## Overpaid accounts/);
+  assert.doesNotMatch(text, new RegExp(input.payout.pools.builder.tree?.root as string));
+  assert.match(writeReport(input), new RegExp(input.payout.pools.builder.tree?.root as string));
 });
 
 test("the report stops the admin when someone is gone from the payroll file", () => {

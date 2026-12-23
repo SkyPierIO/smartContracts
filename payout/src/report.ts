@@ -8,6 +8,7 @@ import type { ChainData, PostedRoot } from "./chain.ts";
 import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
 import type { Config } from "./files.ts";
+import { loweredList } from "./pause.ts";
 import type { BuilderTopUp, Payout } from "./payout.ts";
 import type { Changes } from "./previous.ts";
 
@@ -22,6 +23,10 @@ export type ReportInput = {
   claimFiles: number;
   /** The roots on-chain now, and the end of the period each covers. */
   posted: Record<PoolName, PostedRoot | undefined>;
+  /** Whether PaymentPool was paused at `block`. */
+  paused: boolean;
+  /** Set if this payout may only be calculated while PaymentPool is paused, and it wasn't: why. */
+  pauseFirst: string | undefined;
   topUp: BuilderTopUp;
   /** Every wallet in the payroll file, past and present. */
   staffAccounts: Address[];
@@ -29,7 +34,7 @@ export type ReportInput = {
   changes: Changes | undefined;
 };
 
-const TITLES: Record<PoolName, string> = { network: "Network Pool", builder: "Builder Pool" };
+export const TITLES: Record<PoolName, string> = { network: "Network Pool", builder: "Builder Pool" };
 const POOL_NAMES = ["network", "builder"] as const;
 
 export function writeReport(input: ReportInput): string {
@@ -47,14 +52,7 @@ export function writeReport(input: ReportInput): string {
     "## Read this before signing",
     list(warnings(input), "Nothing unusual found."),
     "## What the Safe posts",
-    ...POOL_NAMES.map((name) => toPost(name, payout)),
-    "## After posting",
-    list([
-      "Once it is in a finalized block, run the script again into a new folder, with this one as `--previous`, to check " +
-        "that every value was posted right.",
-      `Then send each person their own file from \`claims/\` in this folder, privately (${input.claimFiles} in all). ` +
-        "Never send anyone `result.json`, this report or someone else's file.",
-    ]),
+    ...(input.pauseFirst === undefined ? toPostAndAfter(input) : ["**Nothing from this run.**"]),
     "## Overpaid accounts",
     overpaid(payout),
     ...periodSections(input),
@@ -71,7 +69,7 @@ export function writeReport(input: ReportInput): string {
   ].join("\n\n") + "\n";
 }
 
-export function warnings({ period, calendar, payout, posted, topUp, staffAccounts, changes }: ReportInput): string[] {
+export function warnings({ period, calendar, payout, posted, paused, pauseFirst, topUp, staffAccounts, changes }: ReportInput): string[] {
   const found: string[] = [];
   const before = [
     ...payout.pools.builder.accounts.filter((a) => a.claimed > 0n).map((a) => a.account),
@@ -85,6 +83,16 @@ export function warnings({ period, calendar, payout, posted, topUp, staffAccount
         "keep the old one and add the new one with the period it starts in. Go on only if they should never have been " +
         "in the file.",
     );
+  }
+  if (pauseFirst !== undefined) {
+    // Top-ups are left out, because the amounts can still change until the pause.
+    return [
+      ...found,
+      `**Post nothing yet.** ${pauseFirst} Otherwise, first check that the changes below are right. Then pause ` +
+        'PaymentPool, and run the script again once "Read up to finalized block" above shows a time after the pause. ' +
+        "Someone could still claim under the root on-chain now, and this run wouldn't know. Pausing also stops client " +
+        "payments.",
+    ];
   }
   const current = payout.periods.at(-1);
   if (current !== undefined && current.builder.shortfall > 0n) {
@@ -169,13 +177,14 @@ export function warnings({ period, calendar, payout, posted, topUp, staffAccount
   }
   if (changes !== undefined && changes.lowered.length > 0) {
     found.push(
-      "Some accounts can still claim more under the root on-chain now than under the new one: " +
-        changes.lowered
-          .map((a) => `${a.account} (${TITLES[a.pool]}: ${usdc(a.before)}, now ${usdc(a.now)})`)
-          .join("; ") +
-        ". If one of them claims before the new root is posted, this calculation is out of date. Pause PaymentPool. " +
-        'Run the script again once "Read up to finalized block" above shows a time after the pause, so that no claim ' +
-        "is missed. Post the roots, then unpause. Pausing also stops client payments.",
+      `This payout lowers ${loweredList(changes)}. It was calculated while PaymentPool was paused, so no claim is ` +
+        "missed. **Keep it paused until these roots are posted.**",
+    );
+  }
+  if (paused) {
+    found.push(
+      "PaymentPool is paused: clients can't pay and nobody can claim. If that was only for this payout, unpause it in " +
+        "the same Safe transaction as the roots, after them.",
     );
   }
   if (payout.pools.builder.accounts.some((a) => a.toRecover > 0n)) {
@@ -193,6 +202,19 @@ function addMoney(name: PoolName, amount: bigint): string {
     `approve PaymentPool to spend ${amount} base units of USDC (${usdc(amount)} USDC), then call fundPool with ` +
     `pool ${POOLS[name]} and ${amount} base units`
   );
+}
+
+function toPostAndAfter({ payout, claimFiles }: ReportInput): string[] {
+  return [
+    ...POOL_NAMES.map((name) => toPost(name, payout)),
+    "## After posting",
+    list([
+      "Once it is in a finalized block, run the script again into a new folder, with this one as `--previous`, to check " +
+        "that every value was posted right.",
+      `Then send each person their own file from \`claims/\` in this folder, privately (${claimFiles} in all). ` +
+        "Never send anyone `result.json`, this report or someone else's file.",
+    ]),
+  ];
 }
 
 function toPost(name: PoolName, payout: Payout): string {

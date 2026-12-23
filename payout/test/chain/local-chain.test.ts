@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -37,6 +37,7 @@ const anvil = spawn("anvil", [
 let safe: Address, ana: Address, ben: Address, cam: Address, client: Address, validator: Address;
 let usdc: Address, token: Address, pool: Address, vpn: Address;
 let deployedAt: number;
+let camNode: Hex;
 
 function artifact(name: string): { abi: Abi; bytecode: { object: Hex } } {
   return JSON.parse(readFileSync(`../out/${name}.sol/${name}.json`, "utf8"));
@@ -289,7 +290,7 @@ test("an RPC that loses one log never changes a payout unnoticed", async () => {
   const role3 = (account: Address, day: number) =>
     send(safe, vpnContract(), "grantRole", [role("OPERATOR_ROLE"), account], at(3, day));
   await role3(cam, 2);
-  const camNode = await addNode(cam, at(3, 2, 50_000));
+  camNode = await addNode(cam, at(3, 2, 50_000));
   await send(client, poolContract(), "payForAccess", [1, USDC(1_000), `0x${"0".repeat(40)}`], at(3, 3));
   const key = generatePrivateKey();
   const second = await addNode(ana, at(3, 4), key);
@@ -298,7 +299,8 @@ test("an RPC that loses one log never changes a payout unnoticed", async () => {
   await send(cam, vpnContract(), "deactivateNode", [camNode], at(3, 8));
   await role3(ben, 9);
   await finalize(at(4, 1, 600));
-  const base = goodPayout("complete", 3, { payroll: payrollText([]), dormancy: dormancyText([]) });
+  const files3 = { payroll: payrollText([]), dormancy: dormancyText([]) };
+  const base = goodPayout("complete", 3, files3, ["--previous", join(folder, "third")]);
   assert.deepEqual(
     base.result.periods[2].network.accounts.map((a: { days: number }) => a.days).toSorted((a: number, b: number) => a - b),
     [6, 6, 14], // CAM days 2 to 7, BEN days 9 to 14, ANA all
@@ -340,4 +342,50 @@ test("an RPC that loses one log never changes a payout unnoticed", async () => {
     else assert.equal(answer, right, `log ${log.logIndex} of block ${log.blockNumber} was lost unnoticed`);
   }
   assert.ok(stopped >= 20, `only ${stopped} of ${logs.length} lost logs were noticed`);
+});
+
+test("a correction that lowers an amount is refused until PaymentPool is paused", async () => {
+  // Period 3 shares 700: a full share is 233.333333. CAM earned 6/14 of it, 100, but was really dormant on all his days.
+  const files = { payroll: payrollText([]), dormancy: dormancyText([]) };
+  const previous = join(folder, "complete");
+  await post(JSON.parse(readFileSync(join(previous, "result.json"), "utf8")));
+  await finalize(at(4, 1, 1_200));
+  const days = [2, 3, 4, 5, 6, 7].map((day) => ({ nodeId: camNode, date: date(3, day) }));
+  const fixed = { ...files, dormancy: dormancyText(days) };
+  const refused = payout("refused", 3, fixed, ["--previous", previous]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /nothing from this run may be posted/);
+  assert.deepEqual(readdirSync(refused.out), ["report.md"]);
+  assert.match(readFileSync(join(refused.out, "report.md"), "utf8"), /Post nothing yet\.\*\* This payout lowers what \S+ can claim/);
+
+  // Without the previous folder, nobody can tell. The same for a folder that isn't the one that was posted.
+  for (const [name, flags, reason] of [
+    ["no-folder", [], /no `--previous` folder was given/],
+    ["other-folder", ["--previous", join(folder, "third")], /isn't the one in the `--previous` folder/],
+  ] as const) {
+    const run = payout(name, 3, files, [...flags]);
+    assert.equal(run.status, 1, name);
+    assert.match(readFileSync(join(run.out, "report.md"), "utf8"), reason);
+  }
+
+  // A pause that isn't final yet doesn't count. Once it is, the same correction is accepted.
+  await send(safe, poolContract(), "pause", []);
+  assert.equal(payout("too-early", 3, fixed, ["--previous", previous]).status, 1);
+  await finalize(at(4, 1, 1_800));
+  const unclaimed = goodPayout("unclaimed", 3, fixed, ["--previous", previous]);
+  assert.match(unclaimed.report, /It was calculated while PaymentPool was paused/);
+
+  // Say CAM's claim of the 100 landed just before the pause: the run after it takes that into account.
+  await send(safe, poolContract(), "unpause", []);
+  assert.equal(await claim({ out: previous }, cam), USDC(100));
+  await send(safe, poolContract(), "pause", []);
+  await finalize(at(4, 1, 2_400));
+  const correction = goodPayout("correction", 3, fixed, ["--previous", previous]);
+  assert.match(correction.report, new RegExp(`${cam} \\| 100.000000 \\| 0.000000 \\| 100.000000`, "i"));
+  await post(correction.result);
+  await send(safe, poolContract(), "unpause", []);
+  // Now two accounts share the 700: ANA gets 350 and BEN 6/14 of 350. Both can claim it in full. This list has none of
+  // ANA's dormant days in periods 1 and 2, so she earned 350 in each period and has claimed 650.
+  assert.equal(await claim(correction, ana), USDC(3 * 350 - 650));
+  assert.equal(await claim(correction, ben), USDC(150));
 });

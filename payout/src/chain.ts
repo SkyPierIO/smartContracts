@@ -18,6 +18,7 @@ const ALLOWED_CHAINS = [84532, 31337];
 const POOL_VIEWS = parseAbi([
   "function poolLedger(uint8 pool) view returns (bytes32 root, uint256 totalReceived, uint256 totalClaimed, uint256 rootTotal, uint48 lastPeriodEnd)",
   "function claimedOf(uint8 pool, address account) view returns (uint256)",
+  "function paused() view returns (bool)",
 ]);
 const VPN_VIEWS = parseAbi([
   "function validatedNodeCount(address operator) view returns (uint256)",
@@ -143,6 +144,16 @@ export async function checkAgainstContracts(
       same(`node ${nodeId}: ${step}`, node[step], actual[step]);
     }
   }
+}
+
+/** Whether payments and claims were stopped at `block`. */
+export async function isPaused(client: PublicClient, config: Config, block: number): Promise<boolean> {
+  return client.readContract({
+    address: config.paymentPool,
+    abi: POOL_VIEWS,
+    functionName: "paused",
+    blockNumber: BigInt(block),
+  });
 }
 
 export type PostedRoot = { root: Hex; total: bigint; periodEnd: number };

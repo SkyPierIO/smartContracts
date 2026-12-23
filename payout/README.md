@@ -29,10 +29,11 @@ python3 check/recalculate.py ../../private/period-3
 
 Then:
 
-1. Read `report.md`. "Read this before signing" lists shortfalls, needed top-ups, changed past amounts and anyone missing from the payroll file. After a top-up or a pause, wait until it is in a finalized block, then run the script again into a new folder.
+1. Read `report.md`. "Read this before signing" lists shortfalls, needed top-ups, changed past amounts and anyone missing from the payroll file. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+   If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
 3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
-4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. If a value was copied wrong, the report says that what is posted isn't what the folder says. Post the right values again.
+4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. If a value was copied wrong, the report says that what is on-chain isn't what the folder says. Post that folder's values again.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
 6. Commit the posted folder to the private repo. The next payout needs it.
 
@@ -43,6 +44,19 @@ Then:
 | `claims/<wallet>.json` | One person's own amounts, proofs and ready-made claim. Only for people with something to claim |
 | `chain.json` | The raw logs and the block they were read up to |
 | `config.json`, `payroll.json`, `dormancy.json` | Exact copies of the input files |
+
+## Fix a payout that was wrong
+
+Correct the input file, then run the script for the same period, with `--previous` set to the folder that was posted.
+
+If the correction lowers what anyone can claim, the script refuses it until `PaymentPool` is paused. Until the new root is posted, people can still claim the old amount. A claim the script hasn't seen would take money that is owed to others. The order is:
+
+1. Read the refused run's `report.md` and check that the correction is right. **Pausing also stops client payments.**
+2. The Safe pauses `PaymentPool`. Wait until that is in a finalized block, then run the script again.
+3. If the report asks for a top-up, the Safe adds it. Wait again, then run the script again.
+4. The Safe posts the roots and unpauses, in that order, in one transaction.
+
+The script also refuses when it can't tell: a root is on-chain, but `--previous` is missing or holds another root.
 
 ## Claim your pay
 
@@ -58,7 +72,7 @@ This is for the person who gets a claim file. The file is named after your walle
    A wallet that lets you enter transaction data works too: use the same two values and an amount of 0.
 3. `amount` arrives in USDC. It is less if you already claimed part of it.
 
-If it fails with `InvalidProof`, a newer payout has been posted: use your newest file. Nothing is lost, because each file covers everything you haven't claimed yet. `NothingToClaim` means you already have it all.
+If it fails with `InvalidProof`, a newer payout has been posted: use your newest file. Nothing is lost, because each file covers everything you haven't claimed yet. `NothingToClaim` means you already have it all. `EnforcedPause` means that claims are paused: try again later.
 
 **The file is private, the claim isn't.** Like every transaction, it shows your wallet and the amount to anyone.
 
@@ -114,7 +128,6 @@ Where the spec leaves a detail open, the script does this:
 
 - **Testnet only.** It refuses every chain except Base Sepolia and a local one. For mainnet, the script must first check the Safe's signature on the files.
 - **An RPC can lose events without an error.** The script notices when the contracts still show the difference. They don't keep everything: a validation from before a node's last registration, and older roots, are gone. Losing one of those can change someone's pay. That is why the second admin must use another provider. In a period that was already paid, the report also shows it as a changed past amount.
-- **A correction that lowers someone's amount can race with their claim.** The report says so when it can happen: pause `PaymentPool`, wait until that is final, run again, post, unpause.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
 - **A claim file gives a small hint about someone else.** Its proof can hold a hash of one other account's lifetime amount. Someone who knows that wallet can find the amount by trying numbers. Claims are public anyway, so this only matters for amounts not claimed yet.
 - **Network Pool leftovers and top-ups** are never shared out in the MVP.
@@ -124,5 +137,5 @@ Where the spec leaves a detail open, the script does this:
 ```bash
 npm run typecheck
 npm test              # hand-worked examples, input files, 60 random histories compared with the Python check, and 120 simulated operations
-(cd .. && forge build) && npm run test:chain   # two periods and a correction against the real contracts on a local chain, and an RPC that loses events
+(cd .. && forge build) && npm run test:chain   # two periods and a correction against the real contracts on a local chain, a correction that needs a pause, and an RPC that loses events
 ```

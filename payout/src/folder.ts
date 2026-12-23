@@ -32,6 +32,12 @@ export function writeFolder(out: string, content: FolderContent): void {
   for (const claim of content.claims) save(join("claims", `${claim.account}.json`), json(claim));
 }
 
+/** For a run that may not be posted: no roots, proofs or claim files, and nothing a later run could build on. */
+export function writeReportOnly(out: string, report: string): void {
+  mkdirSync(out);
+  writeFileSync(join(out, "report.md"), report);
+}
+
 export function readPrevious(folder: string): Previous {
   const read = (name: string) => readFileSync(join(folder, name), "utf8");
   return {

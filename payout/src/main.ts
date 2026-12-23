@@ -11,11 +11,12 @@ import { parseArgs } from "node:util";
 import { BaseError, createPublicClient, http } from "viem";
 
 import { Calendar } from "./calendar.ts";
-import { checkAgainstContracts, lastRoot, readChain } from "./chain.ts";
+import { checkAgainstContracts, isPaused, lastRoot, readChain } from "./chain.ts";
 import { claimFiles } from "./claims.ts";
 import { decodeLogs } from "./events.ts";
 import { parseConfig, parseDormancy, parsePayroll } from "./files.ts";
-import { readPrevious, writeFolder } from "./folder.ts";
+import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
+import { whyPause } from "./pause.ts";
 import { builderTopUp, computePayout } from "./payout.ts";
 import { changesSince } from "./previous.ts";
 import { usdc, writeReport } from "./report.ts";
@@ -52,6 +53,11 @@ async function main(): Promise<void> {
   const payout = computePayout(events, payroll, dormancy, calendar, period);
   await checkAgainstContracts(client, config, chain.block.number, events, payout.pools);
 
+  const inputs = { config: configText, payroll: payrollText, dormancy: dormancyText };
+  const changes = previous && changesSince(previous, payout, inputs);
+  const posted = { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") };
+  const paused = await isPaused(client, config, chain.block.number);
+  const pauseFirst = paused ? undefined : whyPause(posted, changes);
   const claims = claimFiles(payout, config, period);
   const report = writeReport({
     period,
@@ -61,14 +67,18 @@ async function main(): Promise<void> {
     fileHashes: { payroll: sha256(payrollText), dormancy: sha256(dormancyText) },
     payout,
     claimFiles: claims.length,
-    posted: { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") },
+    posted,
+    paused,
+    pauseFirst,
     topUp: builderTopUp(events, payroll, dormancy, calendar, period, chain.block.time),
     staffAccounts: payroll.people.flatMap((p) => p.accounts.map((a) => a.account)),
-    changes:
-      previous && changesSince(previous, payout, { config: configText, payroll: payrollText, dormancy: dormancyText }),
+    changes,
   });
 
-  const inputs = { config: configText, payroll: payrollText, dormancy: dormancyText };
+  if (pauseFirst !== undefined) {
+    writeReportOnly(out, report);
+    throw new Error(`nothing from this run may be posted. ${out} holds only report.md, which says why and what to do`);
+  }
   writeFolder(out, { ...inputs, chain, period, payout, claims, report });
 
   for (const [name, pool] of Object.entries(payout.pools)) {

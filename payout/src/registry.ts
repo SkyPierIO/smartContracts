@@ -114,7 +114,10 @@ export function countDays(
   for (const [day, nodes] of dormancy) {
     const stranger = [...nodes].find((nodeId) => !known.has(nodeId));
     if (stranger !== undefined) {
-      throw new Error(`dormancy list, ${formatDay(day)}: node ${stranger} was never registered`);
+      throw new Error(
+        `dormancy list, ${formatDay(day)}: node ${stranger} was never registered. Check the id. ` +
+          "If it is right, the RPC left out an event: use another provider",
+      );
     }
   }
 
