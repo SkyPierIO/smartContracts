@@ -1,5 +1,5 @@
 /** The folder one payout is written to. It holds everything the Python check and the next payout need. */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { ChainData } from "./chain.ts";
@@ -39,6 +39,9 @@ export function writeReportOnly(out: string, report: string): void {
 }
 
 export function readPrevious(folder: string): Previous {
+  if (!existsSync(join(folder, "result.json"))) {
+    throw new Error(`--previous: ${folder} holds no result.json. Give the folder that was posted last, not a refused run`);
+  }
   const read = (name: string) => readFileSync(join(folder, name), "utf8");
   return {
     result: read("result.json"),

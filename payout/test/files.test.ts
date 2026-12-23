@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import type { PublicClient } from "viem";
+import type { Address, PublicClient } from "viem";
 
 import { Calendar } from "../src/calendar.ts";
 import { readChain } from "../src/chain.ts";
 import { decodeLogs } from "../src/events.ts";
-import { parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
-import { ANA, BEN, calendar, date, dormancyText, node, payrollText } from "./helpers.ts";
+import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
+import { ANA, BEN, at, calendar, date, dormancyText, node, payrollText } from "./helpers.ts";
 
 const payroll = (text: string) => () => parsePayroll(text, calendar);
 const term = (fromPeriod: number) => ({ fromPeriod, level: "1.000", workClass: "Full Time" });
@@ -49,6 +49,8 @@ test("payroll: an account must be valid and belong to one person", () => {
   // One letter in the wrong case breaks the checksum.
   const typo = ANA.replace("A", "a") as typeof ANA;
   assert.throws(payroll(payrollText([{ account: typo }])), /not a valid address/);
+  // Without capital letters there is no checksum to catch a wrong character.
+  assert.throws(payroll(payrollText([{ account: ANA.toLowerCase() as Address }])), /must have its capital letters/);
 });
 
 test("payroll: histories must cover the first period and be in order", () => {
@@ -80,6 +82,8 @@ test("payroll: amounts held for overpaid accounts are optional and in period ord
   assert.throws(held([{ fromPeriod: 4, usdc: "1" }, { fromPeriod: 4, usdc: "2" }]), /in period order/);
   assert.throws(held([{ fromPeriod: 4, usdc: "-1" }]), /must be text/);
   assert.throws(held([{ fromPeriod: 4, usdc: "1,000" }]), /must be text/);
+  const empty = payrollText([]).replace("{", '{ "heldForOverpaid": null,');
+  assert.throws(payroll(empty), /heldForOverpaid must be a list/);
 });
 
 test("dormancy list: ids and dates must be valid, and an entry appears once", () => {
@@ -88,6 +92,13 @@ test("dormancy list: ids and dates must be valid, and an entry appears once", ()
   assert.throws(() => parseDormancy(dormancyText([entry, entry])), /repeats/);
   assert.throws(() => parseDormancy(dormancyText([{ ...entry, nodeId: "0x12" }])), /32-byte/);
   assert.throws(() => parseDormancy(dormancyText([{ ...entry, date: "2027-1-8" }])), /not a date/);
+
+  const check = (day: string, now: number) => () =>
+    checkDormancyDates(parseDormancy(dormancyText([{ ...entry, date: day }])), calendar, now);
+  assert.doesNotThrow(check(date(1, 1), at(1, 1)));
+  assert.doesNotThrow(check(date(2, 1), at(2, 1, 5)));
+  assert.throws(check(date(0, 14), at(2, 1)), /2027-01-03 is before period 1/);
+  assert.throws(check(date(2, 2), at(2, 1, 86_399)), /2027-01-19 hasn't started yet/);
 });
 
 const goodConfig = {

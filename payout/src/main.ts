@@ -5,16 +5,20 @@
  *     [--previous <folder of the last period's final run>]
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 
 import { BaseError, createPublicClient, http } from "viem";
 
-import { Calendar } from "./calendar.ts";
+import { Calendar, formatTime } from "./calendar.ts";
+import type { PostedRoot } from "./chain.ts";
 import { checkAgainstContracts, isPaused, lastRoot, readChain } from "./chain.ts";
 import { claimFiles } from "./claims.ts";
+import type { PoolName } from "./events.ts";
 import { decodeLogs } from "./events.ts";
-import { parseConfig, parseDormancy, parsePayroll } from "./files.ts";
+import type { Config } from "./files.ts";
+import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "./files.ts";
 import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
 import { builderTopUp, computePayout } from "./payout.ts";
@@ -38,6 +42,10 @@ async function main(): Promise<void> {
   const period = Number(required(values.period, "--period"));
   if (!Number.isSafeInteger(period) || period < 1) throw new Error("--period must be a whole number, 1 or more");
 
+  // Checked before the long read, not after it.
+  if (existsSync(out)) throw new Error(`--out: ${out} exists already. Give every run a new folder`);
+  if (!existsSync(dirname(out))) throw new Error(`--out: the folder ${dirname(out)} doesn't exist`);
+
   const configText = readFileSync(required(values.config, "--config"), "utf8");
   const payrollText = readFileSync(required(values.payroll, "--payroll"), "utf8");
   const dormancyText = readFileSync(required(values.dormancy, "--dormancy"), "utf8");
@@ -47,8 +55,12 @@ async function main(): Promise<void> {
   const dormancy = parseDormancy(dormancyText);
   const previous = values.previous === undefined ? undefined : readPrevious(values.previous);
 
-  const client = createPublicClient({ transport: http(rpcUrl) });
+  if (previous !== undefined) sameDeployment(parseConfig(previous.config), config);
+
+  // Some providers need more than the usual 10 seconds for a large block range.
+  const client = createPublicClient({ transport: http(rpcUrl, { timeout: 60_000 }) });
   const chain = await readChain(client, config, calendar.endTime(period), console.error);
+  checkDormancyDates(dormancy, calendar, chain.block.time);
   const events = decodeLogs(chain.logs, config);
   const payout = computePayout(events, payroll, dormancy, calendar, period);
   await checkAgainstContracts(client, config, chain.block.number, events, payout.pools);
@@ -56,6 +68,7 @@ async function main(): Promise<void> {
   const inputs = { config: configText, payroll: payrollText, dormancy: dormancyText };
   const changes = previous && changesSince(previous, payout, inputs);
   const posted = { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") };
+  notOlderThan(posted, calendar, period);
   const paused = await isPaused(client, config, chain.block.number);
   const pauseFirst = paused ? undefined : whyPause(posted, changes);
   const claims = claimFiles(payout, config, period);
@@ -89,6 +102,29 @@ async function main(): Promise<void> {
     );
   }
   console.log(`Wrote ${out}. Read report.md, then run: python3 check/recalculate.py ${out}`);
+}
+
+/** Another start date or contract than last time would recalculate every period and ask the Safe for money. */
+function sameDeployment(before: Config, now: Config): void {
+  for (const key of ["chainId", "paymentPool", "skypierVPN", "period1Start"] as const) {
+    if (before[key] === now[key]) continue;
+    throw new Error(`config: ${key} is ${now[key]}, but the --previous payout used ${before[key]}. These never change`);
+  }
+}
+
+/** The contract refuses a period end before the last one, so nothing calculated for an older period can be posted. */
+function notOlderThan(posted: Record<PoolName, PostedRoot | undefined>, calendar: Calendar, period: number): void {
+  for (const root of Object.values(posted)) {
+    if (root === undefined || root.periodEnd <= calendar.endTime(period)) continue;
+    const latest = calendar.periodOfTime(root.periodEnd) - 1;
+    throw new Error(
+      `a root with period end ${formatTime(root.periodEnd)} is already on-chain, so the contract refuses one for ` +
+        `period ${period}. ` +
+        (latest > period
+          ? `To correct an older period, fix the file and run the latest one, ${latest}: every run recalculates all periods`
+          : `That period end was typed too late. The payout of period ${latest + 1} replaces it`),
+    );
+  }
 }
 
 function required(value: string | undefined, name: string): string {

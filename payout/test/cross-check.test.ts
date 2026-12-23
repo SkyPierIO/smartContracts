@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { encodeAbiParameters, keccak256, numberToHex, pad, parseAbiParameters, stringToHex, toEventSelector } from "viem";
+import { encodeAbiParameters, keccak256, numberToHex, pad, parseAbiParameters, stringToHex, toEventSelector, getAddress } from "viem";
 import type { Address, Hex } from "viem";
 
 import type { RawLog } from "../src/events.ts";
@@ -33,9 +33,16 @@ const topic = (signature: string): Hex => toEventSelector(`event ${signature}`);
 /** A history the contracts could have produced, with its files. */
 function history(seed: number, periods: number) {
   const { int, pick, chance } = random(seed);
+  // In every tenth history all nodes are dormant all the time, though a Network Pool root was posted.
+  const nobodyEarns = seed % 10 === 7;
   const logs: RawLog[] = [];
   const emit = (address: Address, time: number, topics: Hex[], data: Hex = "0x") =>
     logs.push({ address, time, topics, data, blockNumber: Math.floor(time / 2), logIndex: logs.length });
+
+  const postRoot = (pool: number, time: number, period: number) => {
+    const data = [uint(1), uint(1), uint(calendar.endTime(period))].map((x) => x.slice(2)).join("");
+    emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);
+  };
 
   // Times in order, starting two weeks before period 1. A third are at a midnight and some repeat the last one.
   // Every fifth history is nearly empty.
@@ -95,10 +102,9 @@ function history(seed: number, periods: number) {
       const period = Math.max(lastPosted[pool] ?? 0, ended - int(2));
       if (period < 1) return;
       lastPosted[pool] = period;
-      const data = [uint(1), uint(1), uint(calendar.endTime(period))].map((x) => x.slice(2)).join("");
-      emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);
+      postRoot(pool, time, period);
     } else {
-      const [pool, who] = [int(2), pick(PEOPLE)];
+      const [pool, who] = [nobodyEarns ? 1 : int(2), pick(PEOPLE)];
       const amount = BigInt(1 + int(4_000_000_000));
       const total = (claimed[pool]?.get(who) ?? 0n) + amount;
       claimed[pool]?.set(who, total);
@@ -106,6 +112,8 @@ function history(seed: number, periods: number) {
       emit(POOL, time, [topic("Claimed(uint8 indexed, address indexed, uint256, uint256)"), uint(pool), pad(who)], data);
     }
   });
+
+  if (nobodyEarns) postRoot(0, at(periods + 2, 1), periods);
 
   const people: TestPerson[] = PEOPLE.filter(() => chance(0.8)).map((account) => {
     const [startPeriod, startDay] = [int(periods + 1), 1 + int(14)];
@@ -117,7 +125,7 @@ function history(seed: number, periods: number) {
         workClass: pick(["Full Time", "Full Time Flex", "Part Time"]),
       }));
     // Some people move to a new wallet.
-    const other = `0x${account.slice(2, 4).toLowerCase().repeat(19)}ff`;
+    const other = getAddress(`0x${account.slice(2, 4).toLowerCase().repeat(19)}ff`);
     const accounts = [
       { fromPeriod: 1, account },
       ...(chance(0.3) ? [{ fromPeriod: 2, account: other }] : []),
@@ -132,7 +140,7 @@ function history(seed: number, periods: number) {
 
   const dormant = [...status.keys()].flatMap((nodeId) =>
     Array.from({ length: periods * 14 }, (_, i) => date(1, i + 1))
-      .filter(() => chance(0.2))
+      .filter(() => chance(0.2) || nobodyEarns)
       .map((day) => ({ nodeId, date: day })),
   );
   // Logs can arrive in any order.
@@ -151,8 +159,7 @@ function history(seed: number, periods: number) {
   };
 }
 
-function compute(seed: number) {
-  const period = 1 + (seed % 4);
+function compute(seed: number, period = 1 + (seed % 4)) {
   const { logs, payroll, dormancy } = history(seed, period);
   const events = decodeLogs(logs, { paymentPool: POOL, skypierVPN: VPN });
   const payout = computePayout(events, parsePayroll(payroll, calendar), parseDormancy(dormancy), calendar, period);
@@ -166,7 +173,7 @@ function compute(seed: number) {
 const check = (out: string) => spawnSync("python3", ["check/recalculate.py", out], { encoding: "utf8" });
 
 test("the Python check agrees on 60 random histories", () => {
-  const seen = { shortfall: 0, bonus: 0, overpaid: 0, partDays: 0, noTree: 0 };
+  const seen = { shortfall: 0, bonus: 0, overpaid: 0, partDays: 0, noTree: 0, emptyRoot: 0 };
   for (let seed = 1; seed <= 60; ++seed) {
     const { out, payout } = compute(seed);
     const { status, stdout, stderr } = check(out);
@@ -177,9 +184,21 @@ test("the Python check agrees on 60 random histories", () => {
     if (pools.some((p) => p.accounts.some((a) => a.toRecover > 0n))) ++seen.overpaid;
     if (payout.periods.some((p) => p.network.accounts.some((a) => a.days < 14 && a.share > 0n))) ++seen.partDays;
     if (pools.some((p) => p.tree === undefined)) ++seen.noTree;
+    if (pools.some((p) => p.tree?.totalCumulative === 0n)) ++seen.emptyRoot;
   }
   // The comparison means little if the histories never reach these cases.
   for (const [name, count] of Object.entries(seen)) assert.ok(count >= 3, `only ${count} histories have: ${name}`);
+});
+
+test("the Python check agrees on histories of 60 periods, past the end of a layoff's 78 weeks", () => {
+  for (const seed of [4, 6, 8]) {
+    const { out, payout } = compute(seed, 60);
+    const { status, stdout, stderr } = check(out);
+    assert.equal(status, 0, `seed ${seed}: ${stdout}${stderr}`);
+    // Each has someone laid off early on: paid for 39 periods after that, and not in the last one.
+    const paidIn = (period: number) => payout.periods[period - 1]?.builder.people.length ?? 0;
+    assert.ok(paidIn(35) > paidIn(60), `seed ${seed}: nobody's 78 weeks ended`);
+  }
 });
 
 test("doing once what the report asks for closes every gap, on the same 60 histories", () => {

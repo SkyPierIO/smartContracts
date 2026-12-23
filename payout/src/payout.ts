@@ -1,4 +1,5 @@
 /** The whole calculation: from events and files to each account's lifetime total and one tree per pool. */
+import { zeroAddress } from "viem";
 import type { Address } from "viem";
 
 import type { BuilderMoney, BuilderPeriod } from "./builder.ts";
@@ -35,7 +36,7 @@ export type PoolResult = {
   /** What the Safe must add before the contract accepts this total. */
   topUpNeeded: bigint;
   accounts: AccountTotal[];
-  /** Undefined if nobody has ever earned anything from the pool: then the Safe posts nothing. */
+  /** Undefined if nobody has ever earned anything from the pool and no root is on-chain: then the Safe posts nothing. */
   tree: PoolTree | undefined;
 };
 export type Payout = { periods: PeriodResult[]; pools: Record<PoolName, PoolResult> };
@@ -208,8 +209,22 @@ function poolResult(
     total,
     topUpNeeded: total > received ? total - received : 0n,
     accounts,
-    tree: accounts.length > 0 ? buildTree(pool, accounts, total, periodEnd) : undefined,
+    tree: poolTree(pool, events, accounts, total, periodEnd),
   };
+}
+
+function poolTree(
+  pool: PoolName,
+  events: PayoutEvent[],
+  accounts: AccountTotal[],
+  total: bigint,
+  periodEnd: number,
+): PoolTree | undefined {
+  if (accounts.length > 0) return buildTree(pool, accounts, total, periodEnd);
+  // A correction left nobody with anything, but the root on-chain still lets people claim. The contract refuses an empty
+  // root, so this one holds a single leaf that nobody can use: the zero address, with nothing to claim.
+  const replaces = events.some((e) => e.name === "rootPosted" && e.pool === pool);
+  return replaces ? buildTree(pool, [{ account: zeroAddress, cumulative: 0n }], 0n, periodEnd) : undefined;
 }
 
 function add(totals: Map<Address, bigint>, account: Address, amount: bigint): void {

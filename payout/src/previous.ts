@@ -104,7 +104,8 @@ function configChanges(before: string, now: string): string[] {
   const a = JSON.parse(before) as Record<string, unknown>;
   const b = JSON.parse(now) as Record<string, unknown>;
   return Object.keys(b)
-    .filter((key) => a[key] !== b[key])
+    // How the logs are read doesn't change what they say, and the second admin's provider may need another value.
+    .filter((key) => key !== "logBlockRange" && a[key] !== b[key])
     .map((key) => `config, ${key}: ${a[key]} → ${b[key]}`);
 }
 

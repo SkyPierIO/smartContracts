@@ -331,7 +331,8 @@ def recalculate(folder):
 
     period_end = (first_day + periods * 14) * DAY
     for pool in POOLS:
-        check_pool(compare, pool, result["pools"][pool], earned[pool], ledger(pool_logs, pool), period_end)
+        posted = any(n == "MerkleRootSet" and int(t[0], 16) == POOLS[pool] for n, _, t, _ in pool_logs)
+        check_pool(compare, pool, result["pools"][pool], earned[pool], ledger(pool_logs, pool), period_end, posted)
     check_claim_files(compare, Path(folder), config, result, {pool: ledger(pool_logs, pool)[1] for pool in POOLS})
     return compare
 
@@ -384,7 +385,7 @@ def claim_many(claims):
     return "0x" + (selector + word(32) + word(len(entries)) + b"".join(offsets + entries)).hex()
 
 
-def check_pool(compare, pool, script, earned, received_and_claimed, period_end):
+def check_pool(compare, pool, script, earned, received_and_claimed, period_end, replaces_root):
     received, claimed = received_and_claimed
     totals = {a: max(earned.get(a, 0), claimed.get(a, 0)) for a in earned.keys() | claimed.keys()}
     totals = {a: amount for a, amount in totals.items() if amount > 0}
@@ -397,6 +398,8 @@ def check_pool(compare, pool, script, earned, received_and_claimed, period_end):
         {a: amount - earned.get(a, 0) for a, amount in totals.items()},
     )
     tree = script.get("tree")
+    if not totals and replaces_root:
+        totals = {"0x" + "0" * 40: 0}  # An empty tree isn't possible, so one leaf that nobody can use.
     if not totals:
         compare.same(f"{pool}: tree", tree, None)
         return

@@ -24,8 +24,10 @@ python3 check/recalculate.py ../../private/period-3
 ```
 
 - `--period`: the period to pay. It must be over, and its last block must be final.
-- `--previous`: the folder of the last period's final run, also if there was nothing to post. When correcting a period that was already posted, its own posted run. The report lists what changed since then. Leave it out only for the very first run.
+- `--previous`: the folder of the last period's final run, also if there was nothing to post. When correcting a payout, the folder that was posted last. The report lists what changed since then. Leave it out only for the very first run.
 - `--out`: a new folder. The script never overwrites one.
+
+**Before you run it:** changes to the payroll file and the dormancy list go through the private repo, and the other admin approves each one there. The report gives the SHA-256 of both files; `sha256sum <file>` (`shasum -a 256 <file>` on a Mac) shows whether you both have the same version.
 
 Then:
 
@@ -33,7 +35,7 @@ Then:
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
 3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
-4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. If a value was copied wrong, the report says that what is on-chain isn't what the folder says. Post that folder's values again.
+4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If a value was copied wrong, it says that what is on-chain isn't what the folder says. Post that folder's values again.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
 6. Commit the posted folder to the private repo. The next payout needs it.
 
@@ -47,7 +49,7 @@ Then:
 
 ## Fix a payout that was wrong
 
-Correct the input file, then run the script for the same period, with `--previous` set to the folder that was posted.
+Correct the input file, then run the script for **the latest period that was posted**, with `--previous` set to its folder. That is also how you correct an older period: every run recalculates all periods, and the contract refuses a root for a period before the last one.
 
 If the correction lowers what anyone can claim, the script refuses it until `PaymentPool` is paused. Until the new root is posted, people can still claim the old amount. A claim the script hasn't seen would take money that is owed to others. The order is:
 
@@ -82,11 +84,11 @@ An unknown field, a missing field or an invalid value stops the script. See `exa
 
 **Config** (public): chain id, contract addresses, the block the contracts were deployed in (or an earlier one), how many blocks to ask the RPC for at a time (`logBlockRange`), and the Monday period 1 starts on.
 
-Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds, so each period adds 604,800 blocks: 605 requests at a range of 1,000, or 61 at 10,000. Use a provider's own address rather than the free public one, and the largest range it allows. If it answers that a range is too large, lower `logBlockRange`. If it answers that old state is missing, use a provider with archive data.
+Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds, so each period adds 604,800 blocks: 605 requests at a range of 1,000, or 61 at 10,000, plus one for each block that has an event. Use a provider's own address rather than the free public one, and the largest range it allows. If it answers that a range is too large, lower `logBlockRange`. If it answers that old state is missing, use a provider with archive data.
 
 **Payroll file**
 
-- `accounts`: the wallet that earns the pay, with the period it applies from. For a new wallet, add an entry. **Never edit or replace an old one:** the new wallet would then be owed all past pay again. Pay from before the change stays with the old wallet.
+- `accounts`: the wallet that earns the pay, with the period it applies from. For a new wallet, add an entry. **Never edit or replace an old one:** the new wallet would then be owed all past pay again. Pay from before the change stays with the old wallet. Write addresses with their capital letters, the way a wallet shows them: they hold a checksum that catches typing mistakes.
 - `startDate`, `departure.date`: both are paid days.
 - `departure.type`: `voluntary`, `layoff` or `for cause`.
 - `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
@@ -103,7 +105,7 @@ It starts from period 1 on every run, so correcting a file also corrects past pe
 1. Read all logs up to the last finalized block. Stop if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
 2. Count each operator account's days. A day counts if, when it ends, the account has an operational node that wasn't dormant that day.
 3. Work out each period's Network Pool shares, then its Builder Pool regular pay and bonuses.
-4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover.
+4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover. If nobody has ever earned anything from a pool, there is no root to post. If a root was already posted by mistake, the script makes an empty one that replaces it, because the old one would keep paying.
 
 All money is in whole base units (0.000001 USDC). There are four roundings, all down, one per person each time. The remainders stay in the pool.
 

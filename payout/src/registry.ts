@@ -91,7 +91,8 @@ export class Registry {
   }
 }
 
-const MISSING = "The RPC left out at least one event. Use another provider";
+const MISSING =
+  "At least one event is missing: the RPC left it out, or fromBlock is too late. Use another provider or an earlier block";
 
 function allowed(ok: boolean, problem: string): void {
   if (!ok) throw new Error(`${problem}, which the contract doesn't allow. ${MISSING}`);
@@ -116,7 +117,7 @@ export function countDays(
     if (stranger !== undefined) {
       throw new Error(
         `dormancy list, ${formatDay(day)}: node ${stranger} was never registered. Check the id. ` +
-          "If it is right, the RPC left out an event: use another provider",
+          "If it is right, the RPC left out an event, or fromBlock is too late",
       );
     }
   }

@@ -6,7 +6,7 @@ import { getAddress, isAddress, isHex } from "viem";
 import type { Address, Hex } from "viem";
 
 import type { Calendar } from "./calendar.ts";
-import { parseDate } from "./calendar.ts";
+import { DAY_SECONDS, formatDay, parseDate } from "./calendar.ts";
 
 export const WORK_CLASSES = ["Full Time", "Full Time Flex", "Part Time"] as const;
 export type WorkClass = (typeof WORK_CLASSES)[number];
@@ -86,7 +86,7 @@ export function parsePayroll(text: string, calendar: Calendar): Payroll {
     }
   }
 
-  const heldForOverpaid = array(o.heldForOverpaid ?? [], "heldForOverpaid").map((value, i) => {
+  const heldForOverpaid = array(o.heldForOverpaid === undefined ? [] : o.heldForOverpaid, "heldForOverpaid").map((value, i) => {
     const at = `heldForOverpaid[${i}]`;
     const hold = object(value, at, ["fromPeriod", "usdc"]);
     return {
@@ -115,6 +115,14 @@ export function parseDormancy(text: string): Dormancy {
   return dormancy;
 }
 
+/** A date that can't be right would be ignored, and the node's operator paid for that day. */
+export function checkDormancyDates(dormancy: Dormancy, calendar: Calendar, now: number): void {
+  for (const day of dormancy.keys()) {
+    if (day < calendar.firstDay) throw new Error(`dormancy list: ${formatDay(day)} is before period 1`);
+    if (day * DAY_SECONDS > now) throw new Error(`dormancy list: ${formatDay(day)} hasn't started yet at the last finalized block`);
+  }
+}
+
 /** What is held in `period`: nothing before the first entry. */
 export function heldIn(payroll: Payroll, period: number): bigint {
   return payroll.heldForOverpaid.findLast((h) => h.fromPeriod <= period)?.amount ?? 0n;
@@ -136,7 +144,7 @@ function person(value: unknown, at: string, calendar: Calendar): Person {
     const wallet = object(v, walletAt, ["fromPeriod", "account"]);
     return {
       fromPeriod: wholeNumber(wallet.fromPeriod, `${walletAt}.fromPeriod`, 1),
-      account: address(wallet.account, `${walletAt}.account`),
+      account: checksummed(wallet.account, `${walletAt}.account`),
     };
   });
   checkHistory(accounts, firstPeriod, `${at}.accounts`);
@@ -199,6 +207,13 @@ function address(value: unknown, at: string): Address {
     throw new Error(`${at} is not a valid address`);
   }
   return getAddress(value);
+}
+
+/** An address in lower case hides a typing mistake, and pay for a wrong wallet can't be claimed by anyone. */
+function checksummed(value: unknown, at: string): Address {
+  const account = address(value, at);
+  if (value !== account) throw new Error(`${at} must have its capital letters, the way a wallet shows it`);
+  return account;
 }
 
 function object(value: unknown, at: string, required: string[], optional: string[] = []): Record<string, unknown> {

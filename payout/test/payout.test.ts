@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Address, Hex } from "viem";
-import { decodeFunctionData, parseAbi } from "viem";
+import { decodeFunctionData, encodeAbiParameters, keccak256, parseAbi, parseAbiParameters, zeroAddress } from "viem";
 
 import type { PostedRoot } from "../src/chain.ts";
 import { claimFiles } from "../src/claims.ts";
@@ -92,9 +92,30 @@ test("each person's claim file holds only their own amounts, from every pool tha
 
 test("the report says what to do after posting: check, then send each person only their own file", () => {
   const events = [payment(at(1, 2), 0n, USDC(2_000))];
-  const text = writeReport(reportInput(1, events, [{ account: ANA }]));
+  const input = reportInput(1, events, [{ account: ANA }]);
+  const text = writeReport({ ...input, posted: { network: undefined, builder: undefined } });
   const after = text.split("## After posting")[1]?.split("## ")[0] ?? "";
   assert.match(after, /run the script again.*\n- Then send each person their own file from `claims\/` in this folder, privately \(3 in all\)/);
+
+  // Once the root is on-chain with the right values, the report says that instead of giving them again.
+  const done = writeReport(input);
+  assert.match(done, /\*\*Builder Pool: post nothing\.\*\* The root on-chain is this one/);
+  assert.match(done, /Everything was posted right\. Now send each person their own file/);
+  assert.doesNotMatch(done, /setMerkleRoot|## After posting/);
+  // With only one of two roots on-chain, the other is still to be posted.
+  const both = run(1, [...events, ...active, payment(at(1, 2), USDC(10))], { people: [{ account: ANA }] });
+  const { root, totalCumulative } = both.pools.builder.tree as PoolTree;
+  const builderOnly = { network: undefined, builder: { root, total: totalCumulative, periodEnd: calendar.endTime(1) } };
+  const half = writeReport({ ...input, payout: both, posted: builderOnly });
+  assert.match(half, /\*\*Network Pool\*\*: `setMerkleRoot`/);
+  assert.match(half, /Builder Pool: post nothing/);
+  assert.match(half, /## After posting/);
+  assert.doesNotMatch(half, /Everything was posted right/);
+  // One wrong value, and it gives them again.
+  const right = input.posted.builder as PostedRoot;
+  for (const wrong of [{ root: node(5) }, { total: right.total + 1n }, { periodEnd: calendar.endTime(0) }]) {
+    assert.match(writeReport({ ...input, posted: { ...input.posted, builder: { ...right, ...wrong } } }), /setMerkleRoot/);
+  }
 });
 
 test("a period adds to the lifetime total", () => {
@@ -107,6 +128,20 @@ test("nobody has ever earned anything: no tree", () => {
   const p = run(1, [payment(at(1, 2), USDC(10), USDC(5))]);
   assert.equal(p.pools.network.tree, undefined);
   assert.equal(p.pools.builder.tree, undefined);
+});
+
+test("a correction leaves nobody with anything: an empty root replaces the one on-chain", () => {
+  const events = [payment(at(1, 2), USDC(10)), posted(at(2, 1), "network", 1, USDC(10))];
+  const p = run(1, events);
+  // Without it, the root on-chain would keep paying what nobody has earned. Nobody can claim as the zero address.
+  assert.deepEqual(p.pools.network.accounts, []);
+  assert.equal(p.pools.network.tree?.totalCumulative, 0n);
+  assert.deepEqual(p.pools.network.tree?.claims, [{ account: zeroAddress, cumulativeAmount: 0n, proof: [] }]);
+  const leaf = encodeAbiParameters(parseAbiParameters("uint8, address, uint256"), [0, zeroAddress, 0n]);
+  assert.equal(p.pools.network.tree?.root, keccak256(keccak256(leaf)));
+  assert.equal(p.pools.builder.tree, undefined); // No root there, so nothing to replace.
+  const config = { chainId: 84532, paymentPool: ANA } as ReportInput["config"];
+  assert.deepEqual(claimFiles(p, config, 1), []);
 });
 
 test("claimed 1,200 but earned 1,000: the tree keeps 1,200, and earning 1,000 more gives 800 to claim", () => {
@@ -384,15 +419,17 @@ test("the report says when the previous folder isn't the payout that was posted,
   }
   assert.match(warnings({ ...input, posted: { network: undefined, builder: undefined } })[0] ?? "", /on-chain \(nothing\)/);
   assert.match(warnings({ ...input, changes: undefined })[0] ?? "", /no previous payout folder was given/);
+  // Before the first root too: a run that posted nothing also has a folder to compare with.
+  const nothingPosted = { network: undefined, builder: undefined };
+  assert.match(warnings({ ...input, changes: undefined, posted: nothingPosted })[0] ?? "", /right only for the very first run/);
 });
 
-test("the report says when the contract will refuse the root, or a root has an odd period end", () => {
+test("the report says when a root has an odd period end", () => {
   const input = reportInput(1, builderPay, [{ account: ANA }], [{ account: ANA }]);
   const withEnd = (periodEnd: number) => {
     const builder = { ...(input.posted.builder as PostedRoot), periodEnd };
     return warnings({ ...input, posted: { ...input.posted, builder } }).join("\n");
   };
-  assert.match(withEnd(calendar.endTime(2)), /root for a later period is already posted/);
   assert.match(withEnd(calendar.endTime(1) - 5), /not the end of a period/);
 });
 

@@ -1,6 +1,6 @@
 /** Reads the contracts' logs up to the last finalized block, and checks the result against the contracts' own views. */
 import type { Hex, PublicClient } from "viem";
-import { getAddress, parseAbi } from "viem";
+import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, getAddress, parseAbi } from "viem";
 
 import { formatTime } from "./calendar.ts";
 import type { PayoutEvent, PoolName, RawLog } from "./events.ts";
@@ -50,6 +50,7 @@ export async function readChain(
 
   const last = await client.getBlock({ blockTag: "finalized" });
   const block = { number: Number(last.number), hash: last.hash, time: Number(last.timestamp) };
+  await checkAddresses(client, config, block.number);
   if (block.time < periodEnd) {
     throw new Error(
       `the last finalized block is from ${formatTime(block.time)}; ` +
@@ -71,6 +72,12 @@ export async function readChain(
     );
   }
 
+  // Each contract logs its own setup when it is deployed.
+  for (const name of ["paymentPool", "skypierVPN"] as const) {
+    if (found.some((log) => getAddress(log.address) === config[name])) continue;
+    throw new Error(`no events of ${name} since block ${config.fromBlock}. fromBlock must be the block it was deployed in, or earlier`);
+  }
+
   const times = new Map<number, number>();
   for (const number of new Set(found.map((log) => Number(log.blockNumber)))) {
     times.set(number, Number((await client.getBlock({ blockNumber: BigInt(number) })).timestamp));
@@ -87,6 +94,24 @@ export async function readChain(
     };
   });
   return { chainId, block, logs };
+}
+
+/** Finds a wrong address in the config before the long read. */
+async function checkAddresses(client: PublicClient, config: Config, block: number): Promise<void> {
+  const at = { blockNumber: BigInt(block) };
+  const { paymentPool, skypierVPN } = config;
+  const wrong = (contract: string, address: string) => (error: unknown) => {
+    const answer = (e: unknown) =>
+      e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError;
+    if (!(error instanceof BaseError) || error.walk(answer) === null) throw error;
+    throw new Error(`config: there is no ${contract} at ${address}`);
+  };
+  await client
+    .readContract({ ...at, address: paymentPool, abi: POOL_VIEWS, functionName: "poolLedger", args: [0] })
+    .catch(wrong("PaymentPool", paymentPool));
+  await client
+    .readContract({ ...at, address: skypierVPN, abi: VPN_VIEWS, functionName: "nodeOf", args: [OPERATOR_ROLE] })
+    .catch(wrong("SkypierVPN", skypierVPN));
 }
 
 /**

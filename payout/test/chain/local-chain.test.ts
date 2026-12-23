@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -98,7 +98,13 @@ const balance = (account: Address) =>
   });
 
 /** Runs the command like an admin would. */
-function payout(name: string, period: number, files: { payroll: string; dormancy: string }, extra: string[] = []) {
+function payout(
+  name: string,
+  period: number,
+  files: { payroll: string; dormancy: string },
+  extra: string[] = [],
+  configChanges: Record<string, unknown> = {},
+) {
   const path = (file: string, text: string) => {
     writeFileSync(join(folder, file), text);
     return join(folder, file);
@@ -110,6 +116,7 @@ function payout(name: string, period: number, files: { payroll: string; dormancy
     fromBlock: deployedAt,
     logBlockRange: 7,
     period1Start: "2027-01-04",
+    ...configChanges,
   };
   const out = join(folder, name);
   const args = [
@@ -266,22 +273,36 @@ test("two periods and a correction, from payments to claims", async () => {
   // The same run again gives the same roots.
   await finalize(at(3, 1, 1_800));
   const again = goodPayout("again", 2, fixed, ["--previous", third.out]);
+  assert.match(again.report, /Everything was posted right/);
   assert.deepEqual(again.result.pools.network.tree, third.result.pools.network.tree);
   assert.deepEqual(again.result.pools.builder.tree, third.result.pools.builder.tree);
 });
 
 test("the command stops when it can't trust what it reads", async () => {
   const files = { payroll: payrollText([]), dormancy: dormancyText([]) };
-  const existing = payout("first", 1, files);
-  assert.match(existing.stderr, /EEXIST/);
-
-  // Starting after the first payment misses events, and the contract's own numbers show it.
-  const start = deployedAt;
-  deployedAt = Number(await chain.getBlockNumber({ cacheTime: 0 })) - 3;
-  const incomplete = payout("incomplete", 1, files);
-  deployedAt = start;
-  assert.equal(incomplete.status, 1);
-  assert.match(incomplete.stderr, /the events give 0, the contract says/);
+  const third = ["--previous", join(folder, "third")];
+  const latest = Number(await chain.getBlockNumber({ cacheTime: 0 }));
+  mkdirSync(join(folder, "only-a-report"));
+  const stops: [string, RegExp, ...[number, string[], Record<string, unknown>?]][] = [
+    ["first", /first exists already\. Give every run a new folder/, 2, third],
+    ["no/parent", /the folder .*no doesn't exist/, 2, third],
+    ["x", /only-a-report holds no result\.json/, 2, ["--previous", join(folder, "only-a-report")]],
+    // Period 2 is on-chain. A report for period 1 would only cost the Safe money.
+    ["x", /refuses one for period 1\. To correct an older period, fix the file and run the latest one, 2:/, 1, third],
+    ["x", /period1Start is 2026-12-21, but the --previous payout used 2027-01-04/, 2, third, { period1Start: "2026-12-21" }],
+    ["x", /paymentPool is .* but the --previous payout used/, 2, third, { paymentPool: vpn, skypierVPN: pool }],
+    ["x", /there is no PaymentPool at/, 2, [], { paymentPool: vpn, skypierVPN: pool }],
+    ["x", /there is no SkypierVPN at/, 2, [], { skypierVPN: ana }],
+    ["x", /no events of paymentPool since block/, 2, third, { fromBlock: latest + 1 }],
+    // Starting after the first payment misses events, and the contract's own numbers show it.
+    ["x", /fromBlock is too late/, 2, third, { fromBlock: latest - 25 }],
+  ];
+  for (const [name, problem, period, flags, config] of stops) {
+    const { status, stderr } = payout(name, period, files, flags, config);
+    assert.equal(status, 1, String(problem));
+    assert.match(stderr, problem);
+    assert.equal(existsSync(join(folder, "x")), false);
+  }
 });
 
 test("an RPC that loses one log never changes a payout unnoticed", async () => {
@@ -388,4 +409,55 @@ test("a correction that lowers an amount is refused until PaymentPool is paused"
   // ANA's dormant days in periods 1 and 2, so she earned 350 in each period and has claimed 650.
   assert.equal(await claim(correction, ana), USDC(3 * 350 - 650));
   assert.equal(await claim(correction, ben), USDC(150));
+});
+
+test("a correction leaves nobody with anything: an empty root ends the claims under the old one", async () => {
+  // New contracts, whose period 1 is period 6 of the tests above. ANA is the only operator, and earns 700. Then it turns
+  // out that her node was dormant on every day. She hasn't claimed anything.
+  token = await deployProxy("ClientToken", [safe, ""]);
+  pool = await deployProxy("PaymentPool", [safe, usdc, token, USDC(1_000), 30 * 86_400, 12, 5 * 86_400, 7_000]);
+  vpn = await deployProxy("SkypierVPN", [safe]);
+  await send(safe, vpnContract(), "grantRole", [role("OPERATOR_ROLE"), ana]);
+  await send(safe, vpnContract(), "grantRole", [role("VALIDATOR_ROLE"), validator]);
+  await send(client, [usdc, "MockUSDC"], "approve", [pool, USDC(1_000)]);
+  const nodeId = await addNode(ana, at(5, 14));
+  await send(safe, [token, "ClientToken"], "grantRole", [role("MINTER_ROLE"), pool], at(6, 1, 0));
+  await send(client, poolContract(), "payForAccess", [1, USDC(1_000), `0x${"0".repeat(40)}`], at(6, 2));
+  await finalize(at(7, 1, 600));
+
+  const config = { period1Start: date(6, 1) };
+  const files = { payroll: payrollText([]), dormancy: dormancyText([]) };
+  const wrong = goodPayout("only-ana", 1, files, [], config);
+  assert.equal(wrong.result.pools.builder.tree, undefined);
+  const setRoot = async ({ pool: id, root, totalCumulative, periodEnd }: PoolTree) =>
+    send(safe, poolContract(), "setMerkleRoot", [id, root, totalCumulative, periodEnd]);
+  await setRoot(wrong.result.pools.network.tree);
+
+  await send(safe, poolContract(), "pause", []);
+  await finalize(at(7, 1, 1_200));
+  const days = Array.from({ length: 14 }, (_, i) => ({ nodeId, date: date(6, i + 1) }));
+  const fixed = { ...files, dormancy: dormancyText(days) };
+  const right = goodPayout("nobody", 1, fixed, ["--previous", wrong.out], config);
+  assert.match(right.report, /nobody has earned anything now\. This root replaces the one on-chain/);
+  assert.deepEqual(readdirSync(join(right.out, "claims")), []);
+  await setRoot(right.result.pools.network.tree);
+  await send(safe, poolContract(), "unpause", []);
+  const { transaction } = JSON.parse(readFileSync(claimFile(wrong.out, ana), "utf8"));
+  await assert.rejects(chain.call({ ...transaction, account: ana }), new RegExp(toFunctionSelector("InvalidProof()")));
+
+  await finalize(at(7, 1, 1_800));
+  // Another block range reads the same logs, so it isn't listed as a change.
+  const after = goodPayout("nobody-posted", 1, fixed, ["--previous", right.out], { ...config, logBlockRange: 5 });
+  assert.match(after.report, /Network Pool: post nothing\.\*\* The root on-chain is this one/);
+  assert.doesNotMatch(after.report, /logBlockRange/);
+
+  const future = { ...files, dormancy: dormancyText([{ nodeId, date: date(7, 2) }]) };
+  assert.match(payout("future", 1, future, [], config).stderr, /hasn't started yet at the last finalized block/);
+
+  // A period end typed 20 minutes too late.
+  const { tree } = right.result.pools.network;
+  await setRoot({ ...tree, periodEnd: tree.periodEnd + 1_200 });
+  await finalize(at(7, 1, 2_400));
+  const late = payout("late", 1, fixed, ["--previous", right.out], config);
+  assert.match(late.stderr, /That period end was typed too late\. The payout of period 2 replaces it/);
 });

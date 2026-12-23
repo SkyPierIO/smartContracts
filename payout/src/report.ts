@@ -11,6 +11,7 @@ import type { Config } from "./files.ts";
 import { loweredList } from "./pause.ts";
 import type { BuilderTopUp, Payout } from "./payout.ts";
 import type { Changes } from "./previous.ts";
+import type { PoolTree } from "./tree.ts";
 
 export type ReportInput = {
   period: number;
@@ -145,11 +146,6 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
           `${addMoney(name, pool.topUpNeeded)}. Run the script again once the payment is in a finalized block.`,
       );
     }
-    if (root !== undefined && root.periodEnd > calendar.endTime(period)) {
-      found.push(
-        `${TITLES[name]}: a root for a later period is already posted, so the contract will refuse this one.`,
-      );
-    }
     if (root !== undefined && calendar.startTime(calendar.periodOfTime(root.periodEnd)) !== root.periodEnd) {
       found.push(
         `${TITLES[name]}: the root on-chain was posted with ${formatTime(root.periodEnd)}, which is not the end of ` +
@@ -169,8 +165,14 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
       );
     }
   }
-  if (changes === undefined && (posted.network !== undefined || posted.builder !== undefined)) {
-    found.push("A root is already on-chain but no previous payout folder was given, so changes can't be listed.");
+  if (changes === undefined) {
+    found.push(
+      posted.network !== undefined || posted.builder !== undefined
+        ? "A root is already on-chain but no previous payout folder was given, so changes can't be listed."
+        : "No previous payout folder was given, which is right only for the very first run. If there was an earlier run, " +
+            "give its folder, also if nothing was posted. Without it, this report can't show that someone is missing " +
+            "from the payroll file or that a file changed.",
+    );
   }
   if (changes !== undefined && changes.pastAmounts.length > 0) {
     found.push("Amounts for periods that were already paid have changed. Check each one below.");
@@ -204,9 +206,24 @@ function addMoney(name: PoolName, amount: bigint): string {
   );
 }
 
-function toPostAndAfter({ payout, claimFiles }: ReportInput): string[] {
+function toPostAndAfter({ payout, posted, claimFiles }: ReportInput): string[] {
+  const done = POOL_NAMES.filter((name) => isPosted(payout.pools[name].tree, posted[name]));
+  const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
+  const pools = POOL_NAMES.map((name) =>
+    done.includes(name)
+      ? `**${TITLES[name]}: post nothing.** The root on-chain is this one, with the right total and period end.`
+      : toPost(name, payout),
+  );
+  if (trees.length === 0) return pools;
+  if (done.length === trees.length) {
+    return [
+      ...pools,
+      "Everything was posted right. Now send each person their own file from `claims/` in the folder that was posted, " +
+        "privately. Never send anyone `result.json`, this report or someone else's file.",
+    ];
+  }
   return [
-    ...POOL_NAMES.map((name) => toPost(name, payout)),
+    ...pools,
     "## After posting",
     list([
       "Once it is in a finalized block, run the script again into a new folder, with this one as `--previous`, to check " +
@@ -217,12 +234,25 @@ function toPostAndAfter({ payout, claimFiles }: ReportInput): string[] {
   ];
 }
 
+function isPosted(tree: PoolTree | undefined, root: PostedRoot | undefined): boolean {
+  return (
+    tree !== undefined &&
+    tree.root === root?.root &&
+    tree.totalCumulative === root.total &&
+    tree.periodEnd === root.periodEnd
+  );
+}
+
 function toPost(name: PoolName, payout: Payout): string {
   const { tree, topUpNeeded } = payout.pools[name];
   if (tree === undefined) {
     return `**${TITLES[name]}: post nothing.** Nobody has earned anything from this pool yet.`;
   }
+  const replaces = payout.pools[name].accounts.length === 0;
   return [
+    ...(replaces
+      ? [`${TITLES[name]}: nobody has earned anything now. This root replaces the one on-chain, which still lets people claim.`]
+      : []),
     `**${TITLES[name]}**${topUpNeeded > 0n ? ": top up first, see above" : ""}: \`setMerkleRoot\` with`,
     table(
       ["Argument", "Value"],
