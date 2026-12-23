@@ -1,0 +1,269 @@
+/** The report both admins read before they sign. */
+import type { Address } from "viem";
+
+import { sum } from "./builder.ts";
+import type { Calendar } from "./calendar.ts";
+import { formatDay, formatTime } from "./calendar.ts";
+import type { ChainData, PostedRoot } from "./chain.ts";
+import type { PoolName } from "./events.ts";
+import { POOLS } from "./events.ts";
+import type { Config } from "./files.ts";
+import type { BuilderTopUp, Payout } from "./payout.ts";
+import type { Changes } from "./previous.ts";
+
+export type ReportInput = {
+  period: number;
+  calendar: Calendar;
+  config: Config;
+  block: ChainData["block"];
+  fileHashes: { payroll: string; dormancy: string };
+  payout: Payout;
+  /** The roots on-chain now, and the end of the period each covers. */
+  posted: Record<PoolName, PostedRoot | undefined>;
+  topUp: BuilderTopUp;
+  /** Every wallet in the payroll file, past and present. */
+  staffAccounts: Address[];
+  /** Undefined if no previous payout was given. */
+  changes: Changes | undefined;
+};
+
+const TITLES: Record<PoolName, string> = { network: "Network Pool", builder: "Builder Pool" };
+const POOL_NAMES = ["network", "builder"] as const;
+
+export function writeReport(input: ReportInput): string {
+  const { period, calendar, config, block, fileHashes, payout } = input;
+  return [
+    `# Payout report: period ${period}`,
+    "**Private: this report holds pay data.** Don't put it in the public repo.",
+    list([
+      `Period: ${formatDay(calendar.startDay(period))} to ${formatDay(calendar.lastDay(period))}, both days included (UTC)`,
+      `Chain ${config.chainId}, PaymentPool ${config.paymentPool}, SkypierVPN ${config.skypierVPN}`,
+      `Read up to finalized block ${block.number} (${block.hash}), ${formatTime(block.time)}`,
+      `Payroll file, SHA-256: ${fileHashes.payroll}`,
+      `Dormancy list, SHA-256: ${fileHashes.dormancy}`,
+    ]),
+    "## Read this before signing",
+    list(warnings(input), "Nothing unusual found."),
+    "## What the Safe posts",
+    ...POOL_NAMES.map((name) => toPost(name, payout)),
+    "## Overpaid accounts",
+    overpaid(payout),
+    ...periodSections(input),
+    "## Changes since the previous payout",
+    changesSection(input),
+    "## Lifetime totals",
+    ...POOL_NAMES.flatMap((name) => [
+      `### ${TITLES[name]}`,
+      table(
+        ["Account", "Earned", "Already claimed", "In the tree"],
+        payout.pools[name].accounts.map((a) => [a.account, usdc(a.earned), usdc(a.claimed), usdc(a.cumulative)]),
+      ),
+    ]),
+  ].join("\n\n") + "\n";
+}
+
+export function warnings({ period, calendar, payout, posted, topUp, staffAccounts, changes }: ReportInput): string[] {
+  const found: string[] = [];
+  const before = [
+    ...payout.pools.builder.accounts.filter((a) => a.claimed > 0n).map((a) => a.account),
+    ...(changes?.staffAccounts ?? []),
+  ];
+  const missing = [...new Set(before)].filter((account) => !staffAccounts.includes(account));
+  if (missing.length > 0) {
+    found.push(
+      `**Stop:** ${missing.join(", ")} was in the payroll file or was paid before, but isn't in the file now. That ` +
+        "erases their past pay and gives it to others. If they left, put them back with a departure date. If they have a new wallet, " +
+        "keep the old one and add the new one with the period it starts in. Go on only if they should never have been " +
+        "in the file.",
+    );
+  }
+  const current = payout.periods.at(-1);
+  if (current !== undefined && current.builder.shortfall > 0n) {
+    const { shortfall, owed, available } = current.builder;
+    const closed = posted.builder !== undefined && posted.builder.periodEnd >= calendar.endTime(period);
+    found.push(
+      `Builder Pool shortfall: ${usdc(shortfall)} USDC. Regular pay owed is ${usdc(owed)}, the pool holds ` +
+        `${usdc(available)}. As calculated here, everyone gets the same percentage and there are no bonuses.` +
+        (closed
+          ? " This period's first root is already posted, so a top-up now counts for the period it arrives in and " +
+            "doesn't change this."
+          : ""),
+    );
+  }
+  if (topUp.overpaid !== undefined) {
+    const { amount, hold } = topUp.overpaid;
+    found.push(
+      "Builder Pool: the contract will refuse this root until the Safe adds money for accounts that have claimed more " +
+        "than they earned. First check that the overpaid accounts below are right. Then " +
+        `${addMoney("builder", amount)}, and end \`heldForOverpaid\` in the payroll file with ` +
+        `\`{ "fromPeriod": ${hold.fromPeriod}, "usdc": "${usdc(hold.amount).replaceAll(",", "")}" }\`, in place of ` +
+        "any entry for that period or later. Without that line, the money goes to regular pay first. Run the script " +
+        "again once the payment is in a finalized block.",
+    );
+  }
+  if (topUp.regularPay.length > 0) {
+    const amount = sum(topUp.regularPay.map((r) => r.amount));
+    const parts = topUp.regularPay.map((r) => `${usdc(r.amount)} for period ${r.period}`).join(", ");
+    found.push(
+      `To pay regular pay in full, the Safe can${topUp.overpaid === undefined ? "" : " also"} add ${usdc(amount)} USDC ` +
+        `(${parts}): ${addMoney("builder", amount)} before you post the root. Run the script ` +
+        "again once the payment is in a finalized block.",
+    );
+  }
+  const toRecover = sum(payout.pools.builder.accounts.map((a) => a.toRecover));
+  if (current !== undefined && topUp.overpaid === undefined && current.builder.held > toRecover) {
+    found.push(
+      `Builder Pool: ${usdc(current.builder.held)} USDC is held for overpaid accounts, but only ${usdc(toRecover)} is ` +
+        "still to be recovered. To free the rest for regular pay, add an entry with the lower amount to " +
+        `\`heldForOverpaid\`, from period ${period + 1}.`,
+    );
+  }
+  for (const name of POOL_NAMES) {
+    const pool = payout.pools[name];
+    const root = posted[name];
+    if (name === "network" && pool.topUpNeeded > 0n) {
+      found.push(
+        `${TITLES[name]}: the contract will refuse this root until the Safe adds money for accounts that have claimed ` +
+          "more than they earned. First check that the overpaid accounts below are right. Then " +
+          `${addMoney(name, pool.topUpNeeded)}. Run the script again once the payment is in a finalized block.`,
+      );
+    }
+    if (root !== undefined && root.periodEnd > calendar.endTime(period)) {
+      found.push(
+        `${TITLES[name]}: a root for a later period is already posted, so the contract will refuse this one.`,
+      );
+    }
+    if (root !== undefined && calendar.startTime(calendar.periodOfTime(root.periodEnd)) !== root.periodEnd) {
+      found.push(
+        `${TITLES[name]}: the root on-chain was posted with ${formatTime(root.periodEnd)}, which is not the end of ` +
+          "a period.",
+      );
+    }
+    const expected = changes?.toPost[name];
+    if (
+      changes !== undefined &&
+      (expected?.root !== root?.root || expected?.total !== root?.total || expected?.periodEnd !== root?.periodEnd)
+    ) {
+      const onChain = root && `root ${root.root}, totalCumulative ${root.total}, periodEnd ${root.periodEnd}`;
+      found.push(
+        `${TITLES[name]}: what is posted on-chain (${onChain ?? "nothing"}) isn't what the previous payout folder ` +
+          "says to post. Either it was posted wrong, or this is the wrong folder and the list of changes below may be " +
+          "wrong too.",
+      );
+    }
+  }
+  if (changes === undefined && (posted.network !== undefined || posted.builder !== undefined)) {
+    found.push("A root is already on-chain but no previous payout folder was given, so changes can't be listed.");
+  }
+  if (changes !== undefined && changes.pastAmounts.length > 0) {
+    found.push("Amounts for periods that were already paid have changed. Check each one below.");
+  }
+  if (changes !== undefined && changes.lowered.length > 0) {
+    found.push(
+      "Some accounts can still claim more under the root on-chain now than under the new one: " +
+        changes.lowered
+          .map((a) => `${a.account} (${TITLES[a.pool]}: ${usdc(a.before)}, now ${usdc(a.now)})`)
+          .join("; ") +
+        ". If one of them claims before the new root is posted, this calculation is out of date. Pause PaymentPool. " +
+        'Run the script again once "Read up to finalized block" above shows a time after the pause, so that no claim ' +
+        "is missed. Post the roots, then unpause. Pausing also stops client payments.",
+    );
+  }
+  if (payout.pools.builder.accounts.some((a) => a.toRecover > 0n)) {
+    found.push(
+      "A staff account has claimed more than it earned. Before the difference comes out of their next pay, give them " +
+        "the notice the law requires.",
+    );
+  }
+  return found;
+}
+
+/** What the Safe does to add money, in the order it must do it. */
+function addMoney(name: PoolName, amount: bigint): string {
+  return (
+    `approve PaymentPool to spend ${amount} base units of USDC (${usdc(amount)} USDC), then call fundPool with ` +
+    `pool ${POOLS[name]} and ${amount} base units`
+  );
+}
+
+function toPost(name: PoolName, payout: Payout): string {
+  const { tree, topUpNeeded } = payout.pools[name];
+  if (tree === undefined) {
+    return `**${TITLES[name]}: post nothing.** Nobody has earned anything from this pool yet.`;
+  }
+  return [
+    `**${TITLES[name]}**${topUpNeeded > 0n ? ": top up first, see above" : ""}: \`setMerkleRoot\` with`,
+    table(
+      ["Argument", "Value"],
+      [
+        ["pool", String(tree.pool)],
+        ["root", tree.root],
+        ["totalCumulative", `${tree.totalCumulative} (${usdc(tree.totalCumulative)} USDC)`],
+        ["periodEnd", `${tree.periodEnd} (${formatTime(tree.periodEnd)})`],
+      ],
+    ),
+  ].join("\n\n");
+}
+
+function overpaid(payout: Payout): string {
+  const rows = POOL_NAMES.flatMap((name) =>
+    payout.pools[name].accounts
+      .filter((a) => a.toRecover > 0n)
+      .map((a) => [TITLES[name], a.account, usdc(a.claimed), usdc(a.earned), usdc(a.toRecover)]),
+  );
+  return table(["Pool", "Account", "Claimed", "Earned", "Still to recover"], rows, "None.");
+}
+
+function periodSections({ period, payout }: ReportInput): string[] {
+  const current = payout.periods.at(-1);
+  if (current === undefined) return [];
+  const { network, builder } = current;
+  return [
+    `## Network Pool, period ${period}`,
+    `Income: ${usdc(network.income)} USDC, shared by ${network.accounts.length} operator account(s).`,
+    table(
+      ["Account", "Counted days", "Earned"],
+      network.accounts.map((a) => [a.account, `${a.days} of 14`, usdc(a.share)]),
+    ),
+    `## Builder Pool, period ${period}`,
+    list([
+      `Available: ${usdc(builder.available)} USDC`,
+      `Regular pay owed: ${usdc(builder.owed)} USDC`,
+      `Shortfall: ${usdc(builder.shortfall)} USDC`,
+      `Client money left for the next period: ${usdc(builder.left)} USDC`,
+      `Top-ups not spent: ${usdc(builder.topUpsLeft)} USDC, of which ${usdc(builder.held)} is held for overpaid accounts`,
+    ]),
+    table(
+      ["Account", "Regular pay owed", "Regular pay", "Bonus"],
+      builder.people.map((p) => [p.account, usdc(p.owed), usdc(p.regular), usdc(p.bonus)]),
+    ),
+  ];
+}
+
+function changesSection({ changes }: ReportInput): string {
+  if (changes === undefined) return "No previous payout was given.";
+  return [
+    list(changes.files, "The payroll file and the dormancy list say the same as last time."),
+    "Amounts that changed for periods already paid:",
+    table(
+      ["Pool", "Period", "Account", "Before", "Now"],
+      changes.pastAmounts.map((c) => [TITLES[c.pool], String(c.period), c.account, usdc(c.before), usdc(c.now)]),
+      "None.",
+    ),
+  ].join("\n\n");
+}
+
+/** Base units as USDC with all 6 decimals, for example 1,285.714285. */
+export function usdc(amount: bigint): string {
+  const text = amount.toString().padStart(7, "0");
+  return `${text.slice(0, -6).replace(/\B(?=(\d{3})+$)/g, ",")}.${text.slice(-6)}`;
+}
+
+function list(items: string[], empty = ""): string {
+  return items.length > 0 ? items.map((i) => `- ${i}`).join("\n") : empty;
+}
+
+function table(headings: string[], rows: string[][], empty = "Nobody."): string {
+  if (rows.length === 0) return empty;
+  return [headings, headings.map(() => "---"), ...rows].map((r) => `| ${r.join(" | ")} |`).join("\n");
+}

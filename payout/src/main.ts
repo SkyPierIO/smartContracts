@@ -1,0 +1,98 @@
+/**
+ * Computes one payout and writes it to a new folder. It holds no key and sends no transaction: the Safe posts the roots.
+ *
+ *   RPC_URL=https://... node src/main.ts --config <file> --payroll <file> --dormancy <file> --period <n> --out <folder>
+ *     [--previous <folder of the last period's final run>]
+ */
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+
+import { BaseError, createPublicClient, http } from "viem";
+
+import { Calendar } from "./calendar.ts";
+import { checkAgainstContracts, lastRoot, readChain } from "./chain.ts";
+import { decodeLogs } from "./events.ts";
+import { parseConfig, parseDormancy, parsePayroll } from "./files.ts";
+import { readPrevious, writeFolder } from "./folder.ts";
+import { builderTopUp, computePayout } from "./payout.ts";
+import { changesSince } from "./previous.ts";
+import { usdc, writeReport } from "./report.ts";
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      config: { type: "string" },
+      payroll: { type: "string" },
+      dormancy: { type: "string" },
+      period: { type: "string" },
+      out: { type: "string" },
+      previous: { type: "string" },
+    },
+  });
+  const rpcUrl = process.env.RPC_URL;
+  if (rpcUrl === undefined || rpcUrl === "") throw new Error("set RPC_URL to the RPC address of the chain");
+  const out = required(values.out, "--out");
+  const period = Number(required(values.period, "--period"));
+  if (!Number.isSafeInteger(period) || period < 1) throw new Error("--period must be a whole number, 1 or more");
+
+  const configText = readFileSync(required(values.config, "--config"), "utf8");
+  const payrollText = readFileSync(required(values.payroll, "--payroll"), "utf8");
+  const dormancyText = readFileSync(required(values.dormancy, "--dormancy"), "utf8");
+  const config = parseConfig(configText);
+  const calendar = new Calendar(config.period1Start);
+  const payroll = parsePayroll(payrollText, calendar);
+  const dormancy = parseDormancy(dormancyText);
+  const previous = values.previous === undefined ? undefined : readPrevious(values.previous);
+
+  const client = createPublicClient({ transport: http(rpcUrl) });
+  const chain = await readChain(client, config, calendar.endTime(period), console.error);
+  const events = decodeLogs(chain.logs, config);
+  const payout = computePayout(events, payroll, dormancy, calendar, period);
+  await checkAgainstContracts(client, config, chain.block.number, events, payout.pools);
+
+  const report = writeReport({
+    period,
+    calendar,
+    config,
+    block: chain.block,
+    fileHashes: { payroll: sha256(payrollText), dormancy: sha256(dormancyText) },
+    payout,
+    posted: { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") },
+    topUp: builderTopUp(events, payroll, dormancy, calendar, period, chain.block.time),
+    staffAccounts: payroll.people.flatMap((p) => p.accounts.map((a) => a.account)),
+    changes:
+      previous && changesSince(previous, payout, { config: configText, payroll: payrollText, dormancy: dormancyText }),
+  });
+
+  writeFolder(out, { config: configText, payroll: payrollText, dormancy: dormancyText, chain, period, payout, report });
+
+  for (const [name, pool] of Object.entries(payout.pools)) {
+    console.log(
+      pool.tree === undefined
+        ? `${name}: no root, nobody has earned anything yet`
+        : `${name}: root ${pool.tree.root}, total ${usdc(pool.total)} USDC`,
+    );
+  }
+  console.log(`Wrote ${out}. Read report.md, then run: python3 check/recalculate.py ${out}`);
+}
+
+function required(value: string | undefined, name: string): string {
+  if (value === undefined) throw new Error(`${name} is missing`);
+  return value;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** An RPC error's full message shows the RPC address, which often holds a private key. */
+function describe(error: unknown): string {
+  if (error instanceof BaseError) return `${error.shortMessage} ${error.details ?? ""}`.trim();
+  return error instanceof Error ? error.message : String(error);
+}
+
+main().catch((error: unknown) => {
+  console.error(`Stopped: ${describe(error)}`);
+  process.exitCode = 1;
+});

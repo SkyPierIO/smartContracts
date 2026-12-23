@@ -1,0 +1,250 @@
+/**
+ * Runs the TypeScript calculation and the Python check on the same made-up histories, from raw logs on. The histories
+ * are random but repeatable, and lean towards awkward cases: changes at exactly 00:00, several in one second, late and
+ * repeated roots, top-ups on both sides of a root, shortfalls, and accounts that claimed too much.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { encodeAbiParameters, keccak256, numberToHex, pad, parseAbiParameters, stringToHex, toEventSelector } from "viem";
+import type { Address, Hex } from "viem";
+
+import type { RawLog } from "../src/events.ts";
+import { OPERATOR_ROLE, decodeLogs } from "../src/events.ts";
+import { heldIn, parseDormancy, parsePayroll } from "../src/files.ts";
+import { writeFolder } from "../src/folder.ts";
+import { builderTopUp, closedThrough, computePayout, holdFrom } from "../src/payout.ts";
+import type { TestPerson } from "./helpers.ts";
+import { ANA, BEN, CAM, at, calendar, date, dormancyText, node, payrollText, random } from "./helpers.ts";
+
+const POOL: Address = "0x1111111111111111111111111111111111111111";
+const VPN: Address = "0x2222222222222222222222222222222222222222";
+const PEOPLE = [ANA, BEN, CAM];
+const config = JSON.stringify({ paymentPool: POOL, skypierVPN: VPN, period1Start: "2027-01-04" });
+
+const uint = (n: bigint | number): Hex => numberToHex(n, { size: 32 });
+const topic = (signature: string): Hex => toEventSelector(`event ${signature}`);
+
+/** A history the contracts could have produced, with its files. */
+function history(seed: number, periods: number) {
+  const { int, pick, chance } = random(seed);
+  const logs: RawLog[] = [];
+  const emit = (address: Address, time: number, topics: Hex[], data: Hex = "0x") =>
+    logs.push({ address, time, topics, data, blockNumber: Math.floor(time / 2), logIndex: logs.length });
+
+  // Times in order, starting two weeks before period 1. A third are at a midnight and some repeat the last one.
+  // Every fifth history is nearly empty.
+  const times = Array.from({ length: seed % 5 === 0 ? 12 : 160 }, () => at(int(periods + 2), 1 + int(14), chance(0.3) ? 0 : int(86_400)));
+  times.sort((a, b) => a - b);
+
+  const status = new Map<Hex, "pending" | "validated" | "off">();
+  const approved = new Set<Address>();
+  const claimed = [new Map<Address, bigint>(), new Map<Address, bigint>()];
+  const lastPosted = [0, 0];
+
+  times.forEach((t, i) => {
+    const time = chance(0.15) ? (times[i - 1] ?? t) : t;
+    times[i] = time;
+    const kind = int(10);
+    if (kind < 4) {
+      const n = int(6);
+      const [id, owner] = [node(n + 1), PEOPLE[n % 3] as Address];
+      const now = status.get(id);
+      const by = pad(owner);
+      if (now === undefined || now === "off") {
+        if (!approved.has(owner)) return;
+        const data = encodeAbiParameters(parseAbiParameters("bytes, address"), ["0x1234", owner]);
+        emit(VPN, time, [topic("NodeRegistered(bytes32 indexed, address indexed, bytes, address)"), id, by], data);
+        status.set(id, "pending");
+      } else if (now === "pending" && approved.has(owner) && chance(0.8)) {
+        emit(VPN, time, [topic("NodeValidated(bytes32 indexed, address indexed, address indexed)"), id, by, by]);
+        status.set(id, "validated");
+      } else if (chance(0.5)) {
+        emit(VPN, time, [topic("NodeDeactivated(bytes32 indexed, address indexed, address indexed)"), id, by, by]);
+        status.set(id, "off");
+      }
+    } else if (kind === 4) {
+      const who = pick(PEOPLE);
+      const name = approved.has(who) ? "RoleRevoked" : "RoleGranted";
+      if (name === "RoleRevoked" && chance(0.6)) return;
+      const event = (name: string) => topic(`${name}(bytes32 indexed, address indexed, address indexed)`);
+      emit(VPN, time, [event(name), OPERATOR_ROLE, pad(who), pad(who)]);
+      // The same events for another role must be ignored.
+      const other = keccak256(stringToHex("VALIDATOR_ROLE"));
+      emit(VPN, time, [event(pick(["RoleGranted", "RoleRevoked"])), other, pad(who), pad(who)]);
+      if (name === "RoleGranted") approved.add(who);
+      else approved.delete(who);
+    } else if (kind < 7) {
+      if (time < at(1, 1, 0)) return;
+      const amount = BigInt(int(9_000_000_000));
+      const networkAmount = (amount * 7000n) / 10_000n;
+      const data = [1n, amount, networkAmount, amount - networkAmount, 0n].map((n) => uint(n).slice(2)).join("");
+      const event = topic("AccessPurchased(address indexed, uint256, uint256, uint256, uint256, uint48)");
+      emit(POOL, time, [event, pad(ANA)], `0x${data}`);
+    } else if (kind === 7) {
+      const event = topic("PoolFunded(uint8 indexed, address indexed, uint256)");
+      emit(POOL, time, [event, uint(int(2)), pad(ANA)], uint(1 + int(3_000_000_000)));
+    } else if (kind === 8) {
+      const pool = int(2);
+      const ended = calendar.periodOfTime(time) - 1;
+      const period = Math.max(lastPosted[pool] ?? 0, ended - int(2));
+      if (period < 1) return;
+      lastPosted[pool] = period;
+      const data = [uint(1), uint(1), uint(calendar.endTime(period))].map((x) => x.slice(2)).join("");
+      emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);
+    } else {
+      const [pool, who] = [int(2), pick(PEOPLE)];
+      const amount = BigInt(1 + int(4_000_000_000));
+      const total = (claimed[pool]?.get(who) ?? 0n) + amount;
+      claimed[pool]?.set(who, total);
+      const data: Hex = `0x${uint(amount).slice(2)}${uint(total).slice(2)}`;
+      emit(POOL, time, [topic("Claimed(uint8 indexed, address indexed, uint256, uint256)"), uint(pool), pad(who)], data);
+    }
+  });
+
+  const people: TestPerson[] = PEOPLE.filter(() => chance(0.8)).map((account) => {
+    const [startPeriod, startDay] = [int(periods + 1), 1 + int(14)];
+    const terms = Array.from({ length: periods + 1 }, (_, i) => i + 1)
+      .filter((fromPeriod) => fromPeriod === 1 || chance(0.4))
+      .map((fromPeriod) => ({
+        fromPeriod,
+        level: `${1 + int(6)}.${String(int(1000)).padStart(3, "0")}`,
+        workClass: pick(["Full Time", "Full Time Flex", "Part Time"]),
+      }));
+    // Some people move to a new wallet.
+    const other = `0x${account.slice(2, 4).toLowerCase().repeat(19)}ff`;
+    const accounts = [
+      { fromPeriod: 1, account },
+      ...(chance(0.3) ? [{ fromPeriod: 2, account: other }] : []),
+    ];
+    // Some layoffs are 78 weeks old, so that the pay ends inside the periods.
+    const longAgo = chance(0.3);
+    const type = pick(["voluntary", "layoff", "for cause"]);
+    if (longAgo) return { accounts, startDate: "2020-02-29", terms, departure: { date: date(int(periods) - 38, 1 + int(14)), type } };
+    const person = { accounts, startDate: date(startPeriod, startDay), terms };
+    return chance(0.5) ? { ...person, departure: { date: date(startPeriod + 1 + int(2), 1 + int(14)), type } } : person;
+  });
+
+  const dormant = [...status.keys()].flatMap((nodeId) =>
+    Array.from({ length: periods * 14 }, (_, i) => date(1, i + 1))
+      .filter(() => chance(0.2))
+      .map((day) => ({ nodeId, date: day })),
+  );
+  // Logs can arrive in any order.
+  logs.sort((a, b) => a.data.length - b.data.length);
+  return {
+    logs,
+    payroll: payrollText(
+      people,
+      [
+        { fromPeriod: 1, usdcPerHour: "20" },
+        { fromPeriod: 2, usdcPerHour: "20.123457" },
+      ],
+      chance(0.4) ? [{ fromPeriod: 2, usdc: `${int(3000)}.5` }] : undefined,
+    ),
+    dormancy: dormancyText(dormant),
+  };
+}
+
+function compute(seed: number) {
+  const period = 1 + (seed % 4);
+  const { logs, payroll, dormancy } = history(seed, period);
+  const events = decodeLogs(logs, { paymentPool: POOL, skypierVPN: VPN });
+  const payout = computePayout(events, parsePayroll(payroll, calendar), parseDormancy(dormancy), calendar, period);
+  const out = join(mkdtempSync(join(tmpdir(), "payout-")), "out");
+  const chain = { chainId: 31337, block: { number: 0, hash: node(0), time: 0 }, logs };
+  writeFolder(out, { config, payroll, dormancy, chain, period, payout, report: "" });
+  return { out, payout };
+}
+
+const check = (out: string) => spawnSync("python3", ["check/recalculate.py", out], { encoding: "utf8" });
+
+test("the Python check agrees on 60 random histories", () => {
+  const seen = { shortfall: 0, bonus: 0, overpaid: 0, partDays: 0, noTree: 0 };
+  for (let seed = 1; seed <= 60; ++seed) {
+    const { out, payout } = compute(seed);
+    const { status, stdout, stderr } = check(out);
+    assert.equal(status, 0, `seed ${seed}: ${stdout}${stderr}`);
+    const pools = Object.values(payout.pools);
+    if (payout.periods.some((p) => p.builder.shortfall > 0n)) ++seen.shortfall;
+    if (payout.periods.some((p) => p.builder.people.some((x) => x.bonus > 0n))) ++seen.bonus;
+    if (pools.some((p) => p.accounts.some((a) => a.toRecover > 0n))) ++seen.overpaid;
+    if (payout.periods.some((p) => p.network.accounts.some((a) => a.days < 14 && a.share > 0n))) ++seen.partDays;
+    if (pools.some((p) => p.tree === undefined)) ++seen.noTree;
+  }
+  // The comparison means little if the histories never reach these cases.
+  for (const [name, count] of Object.entries(seen)) assert.ok(count >= 3, `only ${count} histories have: ${name}`);
+});
+
+test("doing once what the report asks for closes every gap, on the same 60 histories", () => {
+  const seen = { overpaid: 0, regularPay: 0, earlierPeriods: 0, samePay: 0 };
+  for (let seed = 1; seed <= 60; ++seed) {
+    const period = 1 + (seed % 4);
+    const { logs, payroll, dormancy } = history(seed, period);
+    const file = parsePayroll(payroll, calendar);
+    const list = parseDormancy(dormancy);
+    const events = decodeLogs(logs, { paymentPool: POOL, skypierVPN: VPN });
+    const time = at(period + 2, 1);
+    const compute = (payrollFile = file) => computePayout(events, payrollFile, list, calendar, period);
+    const before = compute();
+    const { overpaid, regularPay } = builderTopUp(events, file, list, calendar, period, time);
+    if (overpaid !== undefined) ++seen.overpaid;
+    if (regularPay.length > 0) ++seen.regularPay;
+    if (regularPay.some((r) => r.period < period)) ++seen.earlierPeriods;
+
+    // Only what the overpaid accounts need: the contract accepts the root, and nobody's pay changes.
+    events.push({ time, name: "topUp", pool: "network", amount: before.pools.network.topUpNeeded });
+    let after = compute();
+    let updated = file;
+    if (overpaid !== undefined) {
+      events.push({ time, name: "topUp", pool: "builder", amount: overpaid.amount });
+      updated = { ...file, heldForOverpaid: holdFrom(file, overpaid.hold) };
+      after = compute(updated);
+      const excess = before.pools.builder.accounts.reduce((total, a) => total + a.toRecover, 0n);
+      assert.ok(overpaid.amount <= excess, `seed ${seed}: asked for more than was overpaid`);
+    }
+    assert.equal(after.pools.network.topUpNeeded, 0n, `seed ${seed}`);
+    assert.equal(after.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
+    // The report always starts a hold at the first period without a root. A hold that rises later than that can only
+    // be typed by hand. The new one replaces it, so part of its money pays regular pay in the periods in between.
+    const open = Array.from({ length: period }, (_, i) => i + 1).filter((p) => p > closedThrough(events, calendar));
+    const rises = open.some((p, i) => i > 0 && heldIn(file, p) > heldIn(file, p - 1));
+    if (!rises) {
+      ++seen.samePay;
+      assert.deepEqual(after.periods.map((p) => p.builder.people), before.periods.map((p) => p.builder.people), `seed ${seed}`);
+    }
+
+    // With the rest too, everyone in a period without a root gets full pay.
+    for (const { amount } of regularPay) events.push({ time, name: "topUp", pool: "builder", amount });
+    const full = compute(updated);
+    const closed = closedThrough(events, calendar);
+    assert.deepEqual(full.periods.filter((p) => p.period > closed && p.builder.shortfall > 0n), [], `seed ${seed}`);
+    assert.equal(full.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
+  }
+  for (const [what, count] of Object.entries(seen)) assert.ok(count >= 3, `only ${count} histories have: ${what}`);
+});
+
+test("the Python check refuses a result that was changed", () => {
+  const { out } = compute(3);
+  const file = join(out, "result.json");
+  const good = JSON.parse(readFileSync(file, "utf8"));
+  const changes: [string, (r: typeof good) => void][] = [
+    ["an amount in the tree", (r) => (r.pools.network.tree.claims[0].cumulativeAmount += "0")],
+    ["the root", (r) => (r.pools.network.tree.root = node(1))],
+    ["a proof", (r) => r.pools.network.tree.claims[0].proof.push(node(1))],
+    ["a share", (r) => (r.periods[0].network.income += "1")],
+    ["the amount to recover", (r) => (r.pools.network.accounts[0].toRecover += "1")],
+  ];
+  for (const [what, change] of changes) {
+    const bad = structuredClone(good);
+    change(bad);
+    writeFileSync(file, JSON.stringify(bad));
+    const { status, stdout } = check(out);
+    assert.equal(status, 1, what);
+    assert.match(stdout, /DIFFERENT/, what);
+  }
+});

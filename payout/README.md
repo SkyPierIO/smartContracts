@@ -1,0 +1,109 @@
+# Skypier payout script
+
+Every two weeks this script works out what each operator and staff member has earned, and writes one Merkle tree per pool. The Safe posts the roots. The script holds no key and sends no transaction.
+
+A separate Python program recalculates everything with a second method. **Don't post roots it doesn't confirm.**
+
+The rules are in the Skypier spec in Notion (§2, §4 and §6). If this page and the spec disagree, the spec wins.
+
+> **Pay data is private.** Real payroll files, dormancy lists and everything the script writes belong in the private repo. The files in `examples/` are made up.
+
+## Run it
+
+You need Node 22.18 or later, Python 3 (tested with 3.13), and an RPC address for the chain.
+
+```bash
+cd payout
+npm ci
+
+RPC_URL=https://... node src/main.ts \
+  --config config.json --payroll payroll.json --dormancy dormancy.json \
+  --period 3 --previous ../../private/period-2 --out ../../private/period-3
+
+python3 check/recalculate.py ../../private/period-3
+```
+
+- `--period`: the period to pay. It must be over, and its last block must be final.
+- `--previous`: the folder of the last period's final run, also if there was nothing to post. When correcting a period that was already posted, its own posted run. The report lists what changed since then. Leave it out only for the very first run.
+- `--out`: a new folder. The script never overwrites one.
+
+Then:
+
+1. Read `report.md`. "Read this before signing" lists shortfalls, needed top-ups, changed past amounts and anyone missing from the payroll file. After a top-up or a pause, wait until it is in a finalized block, then run the script again into a new folder.
+2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
+3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
+4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. If a value was copied wrong, the report says that what is posted isn't what the folder says. Post the right values again.
+5. Commit the posted folder to the private repo. The next payout needs it.
+
+`result.json` shows everyone's pay. Give each person only their own entry.
+
+| File it writes | Holds |
+| --- | --- |
+| `report.md` | What to post, warnings, shortfall, overpaid accounts, changes |
+| `result.json` | Every amount per period, and each account's proof (`pools.<pool>.tree.claims`) |
+| `chain.json` | The raw logs and the block they were read up to |
+| `config.json`, `payroll.json`, `dormancy.json` | Exact copies of the input files |
+
+## Input files
+
+An unknown field, a missing field or an invalid value stops the script. See `examples/`.
+
+**Config** (public): chain id, contract addresses, the block the contracts were deployed in (or an earlier one), how many blocks to ask the RPC for at a time (`logBlockRange`), and the Monday period 1 starts on.
+
+Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds, so each period adds 604,800 blocks: 605 requests at a range of 1,000, or 61 at 10,000. Use a provider's own address rather than the free public one, and the largest range it allows. If it answers that a range is too large, lower `logBlockRange`. If it answers that old state is missing, use a provider with archive data.
+
+**Payroll file**
+
+- `accounts`: the wallet that earns the pay, with the period it applies from. For a new wallet, add an entry. **Never edit or replace an old one:** the new wallet would then be owed all past pay again. Pay from before the change stays with the old wallet.
+- `startDate`, `departure.date`: both are paid days.
+- `departure.type`: `voluntary`, `layoff` or `for cause`.
+- `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
+- **Never delete someone who has left.** Enter a departure date. Deleting them takes away their past pay and gives it to others.
+- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line to add, and says when it can be lowered.
+- `level`: text with three decimals, `"1.000"` to `"6.999"`. `workClass`: `Full Time`, `Full Time Flex` or `Part Time`.
+
+**Dormancy list**: one entry per dormant day of a node, with the node id and the UTC date. Keep the entries of all past periods, because the script recalculates from period 1 every time.
+
+## How it calculates
+
+It starts from period 1 on every run, so correcting a file also corrects past periods and the lifetime totals.
+
+1. Read all logs up to the last finalized block. Stop if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
+2. Count each operator account's days. A day counts if, when it ends, the account has an operational node that wasn't dormant that day.
+3. Work out each period's Network Pool shares, then its Builder Pool regular pay and bonuses.
+4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover.
+
+All money is in whole base units (0.000001 USDC). There are four roundings, all down, one per person each time. The remainders stay in the pool.
+
+| Amount | Calculation, before rounding down |
+| --- | --- |
+| Network Pool share | income × counted days ÷ (14 × accounts with a counted day) |
+| Regular pay | hourly rate × 8 × level × days per period (9, 7 or 5) × calendar days covered ÷ 14 |
+| Regular pay in a shortfall | regular pay owed × money available ÷ all regular pay owed |
+| Bonus | client money left × weight ÷ all weights, with weight = level × days per period × calendar days employed |
+
+**Bonus in the period someone leaves:** someone who leaves voluntarily or is dismissed gets none, even if they leave on its last day. Someone laid off shares it for the days they were employed.
+
+**Builder Pool top-ups** pay regular pay only, never bonuses. What isn't needed stays in the pool for a later shortfall. Money for an overpaid account must be held with `heldForOverpaid`. Without that line it goes to regular pay first, and the Safe would have to fund the whole payroll before the contract accepts the root.
+
+Where the spec leaves a detail open, the script does this:
+
+- **Several periods without a root:** a Builder Pool top-up goes to the oldest one first. This also happens when nobody could be paid in period 1. The report gives the amount that pays them all, and says which period each part is for. A top-up before period 1 counts for period 1.
+- **The base rate** in force applies to laid-off people too.
+- **Someone who comes back** after leaving needs a new entry with a new wallet, because a wallet belongs to one entry. If they were laid off, the old entry keeps paying until its 78 weeks end.
+
+## Limits
+
+- **Testnet only.** It refuses every chain except Base Sepolia and a local one. For mainnet, the script must first check the Safe's signature on the files.
+- **An RPC can lose events without an error.** The script notices when the contracts still show the difference. They don't keep everything: a validation from before a node's last registration, and older roots, are gone. Losing one of those can change someone's pay. That is why the second admin must use another provider. In a period that was already paid, the report also shows it as a changed past amount.
+- **A correction that lowers someone's amount can race with their claim.** The report says so when it can happen: pause `PaymentPool`, wait until that is final, run again, post, unpause.
+- **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
+- **Network Pool leftovers and top-ups** are never shared out in the MVP.
+
+## Tests
+
+```bash
+npm run typecheck
+npm test              # hand-worked examples, input files, 60 random histories compared with the Python check, and 120 simulated operations
+(cd .. && forge build) && npm run test:chain   # two periods and a correction against the real contracts on a local chain, and an RPC that loses events
+```

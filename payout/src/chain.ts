@@ -1,0 +1,161 @@
+/** Reads the contracts' logs up to the last finalized block, and checks the result against the contracts' own views. */
+import type { Hex, PublicClient } from "viem";
+import { getAddress, parseAbi } from "viem";
+
+import { formatTime } from "./calendar.ts";
+import type { PayoutEvent, PoolName, RawLog } from "./events.ts";
+import { OPERATOR_ROLE, POOLS } from "./events.ts";
+import type { Config } from "./files.ts";
+import type { PoolResult } from "./payout.ts";
+import { Registry } from "./registry.ts";
+
+/**
+ * Base Sepolia, and a local test chain. On mainnet the script must refuse files the Safe hasn't signed (Decision log,
+ * 2026-12-22). That check isn't built yet, so mainnet is refused altogether.
+ */
+const ALLOWED_CHAINS = [84532, 31337];
+
+const POOL_VIEWS = parseAbi([
+  "function poolLedger(uint8 pool) view returns (bytes32 root, uint256 totalReceived, uint256 totalClaimed, uint256 rootTotal, uint48 lastPeriodEnd)",
+  "function claimedOf(uint8 pool, address account) view returns (uint256)",
+]);
+const VPN_VIEWS = parseAbi([
+  "function validatedNodeCount(address operator) view returns (uint256)",
+  "function hasRole(bytes32 role, address account) view returns (bool)",
+  "struct Node { address operator; uint8 status; uint48 registeredAt; uint48 validatedAt; uint48 deactivatedAt; address validator; address nodeKey; }",
+  "function nodeOf(bytes32 nodeId) view returns (Node)",
+]);
+/** SkypierVPN's NodeStatus, by number. */
+const NODE_STATUS = ["none", "pending", "validated", "deactivated"];
+
+export type ChainData = {
+  chainId: number;
+  /** The last finalized block when the script ran. */
+  block: { number: number; hash: Hex; time: number };
+  logs: RawLog[];
+};
+
+export async function readChain(
+  client: PublicClient,
+  config: Config,
+  periodEnd: number,
+  say: (line: string) => void = () => {},
+): Promise<ChainData> {
+  const chainId = await client.getChainId();
+  if (chainId !== config.chainId) throw new Error(`the RPC serves chain ${chainId}, the config says ${config.chainId}`);
+  if (!ALLOWED_CHAINS.includes(chainId)) {
+    throw new Error(`chain ${chainId} is refused: the check of the Safe's signature on the files isn't built yet`);
+  }
+
+  const last = await client.getBlock({ blockTag: "finalized" });
+  const block = { number: Number(last.number), hash: last.hash, time: Number(last.timestamp) };
+  if (block.time < periodEnd) {
+    throw new Error(
+      `the last finalized block is from ${formatTime(block.time)}; ` +
+        `the period ends at ${formatTime(periodEnd)}. Try again later`,
+    );
+  }
+
+  const requests = Math.ceil((block.number - config.fromBlock + 1) / config.logBlockRange);
+  say(`Reading blocks ${config.fromBlock} to ${block.number} in ${requests} requests. This can take a while.`);
+  const found = [];
+  for (let from = config.fromBlock; from <= block.number; from += config.logBlockRange) {
+    const to = Math.min(from + config.logBlockRange - 1, block.number);
+    found.push(
+      ...(await client.getLogs({
+        address: [config.paymentPool, config.skypierVPN],
+        fromBlock: BigInt(from),
+        toBlock: BigInt(to),
+      })),
+    );
+  }
+
+  const times = new Map<number, number>();
+  for (const number of new Set(found.map((log) => Number(log.blockNumber)))) {
+    times.set(number, Number((await client.getBlock({ blockNumber: BigInt(number) })).timestamp));
+  }
+  const logs = found.map((log) => {
+    const blockNumber = Number(log.blockNumber);
+    return {
+      address: getAddress(log.address),
+      blockNumber,
+      logIndex: log.logIndex,
+      time: times.get(blockNumber) as number,
+      topics: log.topics,
+      data: log.data,
+    };
+  });
+  return { chainId, block, logs };
+}
+
+/**
+ * Compares what the events add up to with what the contracts say at the same block. A difference means events are
+ * missing or misread, so it stops the script.
+ */
+export async function checkAgainstContracts(
+  client: PublicClient,
+  config: Config,
+  block: number,
+  events: PayoutEvent[],
+  pools: Record<PoolName, PoolResult>,
+): Promise<void> {
+  const blockNumber = BigInt(block);
+  const poolView = { address: config.paymentPool, abi: POOL_VIEWS, blockNumber } as const;
+  const vpnView = { address: config.skypierVPN, abi: VPN_VIEWS, blockNumber } as const;
+
+  for (const name of ["network", "builder"] as const) {
+    const pool = POOLS[name];
+    const [root, received, claimed, , lastPeriodEnd] = await client.readContract({
+      ...poolView,
+      functionName: "poolLedger",
+      args: [pool],
+    });
+    const posted = lastRoot(events, name);
+    same(`${name} pool: received`, pools[name].received, received);
+    same(`${name} pool: claimed`, pools[name].claimed, claimed);
+    same(`${name} pool: root`, posted?.root ?? `0x${"0".repeat(64)}`, root);
+    same(`${name} pool: last period end`, posted?.periodEnd ?? 0, lastPeriodEnd);
+    for (const { account, claimed: expected } of pools[name].accounts) {
+      const actual = await client.readContract({ ...poolView, functionName: "claimedOf", args: [pool, account] });
+      same(`${name} pool: claimed by ${account}`, expected, actual);
+    }
+  }
+
+  const registry = new Registry();
+  for (const event of events) registry.apply(event);
+  for (const operator of registry.operatorsSeen) {
+    same(
+      `validated nodes of ${operator}`,
+      BigInt(registry.validatedNodeCount(operator)),
+      await client.readContract({ ...vpnView, functionName: "validatedNodeCount", args: [operator] }),
+    );
+    same(
+      `whether ${operator} is approved`,
+      registry.approved.has(operator),
+      await client.readContract({ ...vpnView, functionName: "hasRole", args: [OPERATOR_ROLE, operator] }),
+    );
+  }
+  for (const [nodeId, node] of registry.nodes) {
+    const actual = await client.readContract({ ...vpnView, functionName: "nodeOf", args: [nodeId] });
+    same(`node ${nodeId}: status`, node.status, NODE_STATUS[actual.status]);
+    // The times show a lost event even when the status ends up right.
+    for (const step of ["registeredAt", "validatedAt", "deactivatedAt"] as const) {
+      same(`node ${nodeId}: ${step}`, node[step], actual[step]);
+    }
+  }
+}
+
+export type PostedRoot = { root: Hex; total: bigint; periodEnd: number };
+
+/** The root a pool has now, from its events. */
+export function lastRoot(events: PayoutEvent[], pool: PoolName): PostedRoot | undefined {
+  return events.findLast((e) => e.name === "rootPosted" && e.pool === pool) as
+    | Extract<PayoutEvent, { name: "rootPosted" }>
+    | undefined;
+}
+
+function same<T>(what: string, fromEvents: T, fromContract: T): void {
+  if (fromEvents !== fromContract) {
+    throw new Error(`${what}: the events give ${fromEvents}, the contract says ${fromContract}`);
+  }
+}
