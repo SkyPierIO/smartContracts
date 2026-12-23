@@ -4,12 +4,12 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 
-import { concat, createPublicClient, createTestClient, custom, encodeFunctionData, http, keccak256, parseAbi, publicActions, walletActions } from "viem";
+import { concat, createPublicClient, createTestClient, custom, encodeFunctionData, getAddress, http, keccak256, toFunctionSelector, parseAbi, publicActions, walletActions } from "viem";
 import type { Abi, Address, Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount, sign } from "viem/accounts";
 import { foundry } from "viem/chains";
@@ -19,6 +19,7 @@ import type { RawLog } from "../../src/events.ts";
 import { decodeLogs } from "../../src/events.ts";
 import { parseConfig, parseDormancy, parsePayroll } from "../../src/files.ts";
 import { computePayout } from "../../src/payout.ts";
+import { usdc as usdcText } from "../../src/report.ts";
 import type { PoolTree } from "../../src/tree.ts";
 import { USDC, at, calendar, date, dormancyText, payrollText } from "../helpers.ts";
 
@@ -138,17 +139,19 @@ async function post({ pools }: { pools: Record<string, { tree: PoolTree }> }): P
   }
 }
 
-/** Claims with the proof the script wrote, and returns what arrived in the wallet. */
-async function claim({ pools }: { pools: Record<string, { tree: PoolTree }> }, name: string, account: Address) {
-  const tree = pools[name]?.tree as PoolTree;
-  const entry = tree.claims.find((c) => c.account.toLowerCase() === account.toLowerCase());
+/** Sends the transaction in the account's own claim file, and returns what arrived in the wallet. */
+async function claim({ out }: { out: string }, account: Address): Promise<bigint> {
+  const { amount, transaction } = JSON.parse(readFileSync(claimFile(out, account), "utf8"));
   const had = await balance(account);
-  const args = [tree.pool, entry?.cumulativeAmount, entry?.proof];
-  // A dry run first, because a reverted transaction's receipt doesn't say why.
-  await chain.simulateContract({ address: pool, abi: artifact("PaymentPool").abi, functionName: "claim", args, account });
-  await send(account, poolContract(), "claim", args);
-  return (await balance(account)) - had;
+  await chain.call({ ...transaction, account }); // A dry run first, because a receipt doesn't say why it failed.
+  const hash = await chain.sendTransaction({ ...transaction, account });
+  assert.equal((await chain.waitForTransactionReceipt({ hash })).status, "success");
+  const paid = (await balance(account)) - had;
+  assert.equal(amount, `${usdcText(paid)} USDC`);
+  return paid;
 }
+
+const claimFile = (out: string, account: Address) => join(out, "claims", `${getAddress(account)}.json`);
 
 /** Moves the chain past `time` and far enough for that to be final. */
 async function finalize(time: number): Promise<void> {
@@ -223,9 +226,12 @@ test("two periods and a correction, from payments to claims", async () => {
   await finalize(at(2, 1, 1_200));
   const first = goodPayout("first", 1, { payroll: staff(), dormancy: none });
   await post(first.result);
-  assert.equal(await claim(first.result, "network", ana), USDC(350)); // 700 / 2, all 14 days
-  assert.equal(await claim(first.result, "network", ben), USDC(175)); // 700 / 2 x 7 / 14
-  assert.equal(await claim(first.result, "builder", cam), USDC(800));
+  // Someone else who gets hold of ANA's file can't use it.
+  const { transaction } = JSON.parse(readFileSync(claimFile(first.out, ana), "utf8"));
+  await assert.rejects(chain.call({ ...transaction, account: ben }), new RegExp(toFunctionSelector("InvalidProof()")));
+  assert.equal(await claim(first, ana), USDC(350)); // 700 / 2, all 14 days
+  assert.equal(await claim(first, ben), USDC(175)); // 700 / 2 x 7 / 14
+  assert.equal(await claim(first, cam), USDC(800));
 
   // Period 2. A client pays 1,000. BEN gives up the role on day 3. ANA is dormant on days 5 and 6. CAM leaves on day 5.
   await send(client, poolContract(), "payForAccess", [1, USDC(1_000), `0x${"0".repeat(40)}`], at(2, 2));
@@ -236,9 +242,9 @@ test("two periods and a correction, from payments to claims", async () => {
   const second = goodPayout("second", 2, files, ["--previous", first.out]);
   assert.doesNotMatch(second.report, /doesn't match|already paid have changed/);
   await post(second.result);
-  assert.equal(await claim(second.result, "network", ana), USDC(300)); // 350 x 12 / 14
-  assert.equal(await claim(second.result, "network", ben), USDC(50)); // 350 x 2 / 14
-  assert.equal(await claim(second.result, "builder", cam), 285_714_285n); // 800 x 5 / 14, rounded down
+  assert.equal(await claim(second, ana), USDC(300)); // 350 x 12 / 14
+  assert.equal(await claim(second, ben), USDC(50)); // 350 x 2 / 14
+  assert.equal(await claim(second, cam), 285_714_285n); // 800 x 5 / 14, rounded down
 
   // Correction. ANA was also dormant on days 1 to 7 of period 1: she earned 475 but has claimed 650.
   // CAM really left on day 6: 800 x 6 / 14 is more than the 300 the pool has, so he gets 300.
@@ -249,8 +255,12 @@ test("two periods and a correction, from payments to claims", async () => {
   assert.match(third.report, new RegExp(`${ana} \\| 650.000000 \\| 475.000000 \\| 175.000000`, "i"));
   assert.match(third.report, /already paid have changed/);
   await post(third.result);
-  await assert.rejects(claim(third.result, "network", ana), /NothingToClaim/);
-  assert.equal(await claim(third.result, "builder", cam), 14_285_715n); // 300 - 285.714285
+  assert.equal(existsSync(claimFile(third.out, ana)), false);
+  const { pool: id, claims } = third.result.pools.network.tree;
+  const { cumulativeAmount, proof } = claims.find((c: { account: Address }) => c.account === getAddress(ana));
+  const direct = { address: pool, abi: artifact("PaymentPool").abi, functionName: "claim", account: ana };
+  await assert.rejects(chain.simulateContract({ ...direct, args: [id, cumulativeAmount, proof] }), /NothingToClaim/);
+  assert.equal(await claim(third, cam), 14_285_715n); // 300 - 285.714285
 
   // The same run again gives the same roots.
   await finalize(at(3, 1, 1_800));

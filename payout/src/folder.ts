@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { ChainData } from "./chain.ts";
+import type { ClaimFile } from "./claims.ts";
 import type { Payout } from "./payout.ts";
 import type { Previous } from "./previous.ts";
 
@@ -14,6 +15,7 @@ export type FolderContent = {
   chain: ChainData;
   period: number;
   payout: Payout;
+  claims: ClaimFile[];
   report: string;
 };
 
@@ -26,6 +28,8 @@ export function writeFolder(out: string, content: FolderContent): void {
   save("chain.json", json(content.chain));
   save("result.json", json({ period: content.period, ...content.payout }));
   save("report.md", content.report);
+  mkdirSync(join(out, "claims"));
+  for (const claim of content.claims) save(join("claims", `${claim.account}.json`), json(claim));
 }
 
 export function readPrevious(folder: string): Previous {

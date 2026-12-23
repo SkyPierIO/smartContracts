@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Recalculates a payout with a second, separate method and compares every amount, total, root and proof.
+"""Recalculates a payout with a second, separate method and compares every amount, total, root, proof and
+claim file.
 
     python3 check/recalculate.py <payout folder>
 
@@ -331,7 +332,56 @@ def recalculate(folder):
     period_end = (first_day + periods * 14) * DAY
     for pool in POOLS:
         check_pool(compare, pool, result["pools"][pool], earned[pool], ledger(pool_logs, pool), period_end)
+    check_claim_files(compare, Path(folder), config, result, {pool: ledger(pool_logs, pool)[1] for pool in POOLS})
     return compare
+
+
+def check_claim_files(compare, folder, config, result, claimed):
+    """Builds every claim file again from the trees checked above. Also finds a missing file and an extra field."""
+    expected = {}
+    for pool, number in POOLS.items():
+        for claim in result["pools"][pool].get("tree", {}).get("claims", []):
+            account, amount = claim["account"], int(claim["cumulativeAmount"])
+            new = amount - claimed[pool].get(account.lower(), 0)
+            if new > 0:
+                expected.setdefault(account, []).append((number, amount, claim["proof"], new))
+    files = {}
+    for path in (folder / "claims").iterdir():
+        files[path.name] = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_repeated_keys)
+    compare.same("who gets a claim file", sorted(files), sorted(f"{account}.json" for account in expected))
+    for account, claims in expected.items():
+        paid = sum(new for *_, new in claims)
+        compare.same(
+            f"claim file of {account}",
+            as_text(files.get(f"{account}.json")),
+            as_text({
+                "account": account,
+                "period": result["period"],
+                "amount": f"{paid // 10**6:,}.{paid % 10**6:06} USDC",
+                "chainId": config["chainId"],
+                "claims": [{"pool": n, "cumulativeAmount": str(a), "proof": proof} for n, a, proof, _ in claims],
+                "transaction": {"to": config["paymentPool"], "data": claim_many(claims)},
+            }),
+        )
+
+
+def as_text(value):
+    """One spelling for comparing JSON: fields in order, and addresses without the capitals of their checksum."""
+    return json.dumps(value, sort_keys=True).lower()
+
+
+def claim_many(claims):
+    """The call data of claimMany((uint8,uint256,bytes32[])[]), laid out by hand from the ABI specification."""
+    def word(number):
+        return number.to_bytes(32, "big")
+
+    entries = [
+        word(pool) + word(amount) + word(96) + word(len(proof)) + b"".join(bytes.fromhex(p[2:]) for p in proof)
+        for pool, amount, proof, _ in claims
+    ]
+    offsets = [word(32 * len(entries) + sum(len(e) for e in entries[:i])) for i in range(len(entries))]
+    selector = keccak256(b"claimMany((uint8,uint256,bytes32[])[])")[:4]
+    return "0x" + (selector + word(32) + word(len(entries)) + b"".join(offsets + entries)).hex()
 
 
 def check_pool(compare, pool, script, earned, received_and_claimed, period_end):

@@ -33,16 +33,34 @@ Then:
 2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
 3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
 4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. If a value was copied wrong, the report says that what is posted isn't what the folder says. Post the right values again.
-5. Commit the posted folder to the private repo. The next payout needs it.
-
-`result.json` shows everyone's pay. Give each person only their own entry.
+5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
+6. Commit the posted folder to the private repo. The next payout needs it.
 
 | File it writes | Holds |
 | --- | --- |
 | `report.md` | What to post, warnings, shortfall, overpaid accounts, changes |
-| `result.json` | Every amount per period, and each account's proof (`pools.<pool>.tree.claims`) |
+| `result.json` | Everyone's amounts per period, and every proof |
+| `claims/<wallet>.json` | One person's own amounts, proofs and ready-made claim. Only for people with something to claim |
 | `chain.json` | The raw logs and the block they were read up to |
 | `config.json`, `payroll.json`, `dormancy.json` | Exact copies of the input files |
+
+## Claim your pay
+
+This is for the person who gets a claim file. The file is named after your wallet, and only that wallet can use it.
+
+1. Check that `transaction.to` is Skypier's PaymentPool address, from a place you already trust and not from the message the file came in. Never send a transaction to another address, and never give anyone your key.
+2. Send the transaction from your wallet, with a little ETH on the same chain for gas. With [Foundry](https://getfoundry.sh), this asks for your key without showing it:
+
+   ```bash
+   cast send --rpc-url https://... --interactive <transaction.to> --data <transaction.data>
+   ```
+
+   A wallet that lets you enter transaction data works too: use the same two values and an amount of 0.
+3. `amount` arrives in USDC. It is less if you already claimed part of it.
+
+If it fails with `InvalidProof`, a newer payout has been posted: use your newest file. Nothing is lost, because each file covers everything you haven't claimed yet. `NothingToClaim` means you already have it all.
+
+**The file is private, the claim isn't.** Like every transaction, it shows your wallet and the amount to anyone.
 
 ## Input files
 
@@ -98,6 +116,7 @@ Where the spec leaves a detail open, the script does this:
 - **An RPC can lose events without an error.** The script notices when the contracts still show the difference. They don't keep everything: a validation from before a node's last registration, and older roots, are gone. Losing one of those can change someone's pay. That is why the second admin must use another provider. In a period that was already paid, the report also shows it as a changed past amount.
 - **A correction that lowers someone's amount can race with their claim.** The report says so when it can happen: pause `PaymentPool`, wait until that is final, run again, post, unpause.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
+- **A claim file gives a small hint about someone else.** Its proof can hold a hash of one other account's lifetime amount. Someone who knows that wallet can find the amount by trying numbers. Claims are public anyway, so this only matters for amounts not claimed yet.
 - **Network Pool leftovers and top-ups** are never shared out in the MVP.
 
 ## Tests

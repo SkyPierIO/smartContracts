@@ -2,9 +2,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { Address } from "viem";
+import type { Address, Hex } from "viem";
+import { decodeFunctionData, parseAbi } from "viem";
 
 import type { PostedRoot } from "../src/chain.ts";
+import { claimFiles } from "../src/claims.ts";
 import type { PayoutEvent } from "../src/events.ts";
 import { parseDormancy, parsePayroll } from "../src/files.ts";
 import { builderTopUp } from "../src/payout.ts";
@@ -54,6 +56,43 @@ test("the tree matches the contract's known-answer test (test_MerkleLeafFormat, 
     buildTree("builder", [two[0]], 1_000_000n, 0).root,
     "0xfbb621558980b7a649b6bcb7242de13e4f8375af55a5701ffe3ef9eb5a56c38d",
   );
+});
+
+test("each person's claim file holds only their own amounts, from every pool that owes them something", () => {
+  // Network Pool: ANA and BEN earn 50 each. Builder Pool: ANA is owed 1,440 and there are 100, so she gets 100.
+  // BEN has claimed all of his. ANA has claimed 20 of her Network Pool share.
+  const p = run(
+    1,
+    [
+      ...activeFrom(at(0, 9), ANA, node(1)),
+      ...activeFrom(at(0, 9), BEN, node(2)),
+      payment(at(1, 2), USDC(100), USDC(100)),
+      claimed(at(2, 1), "network", ANA, USDC(20)),
+      claimed(at(2, 1), "network", BEN, USDC(50)),
+    ],
+    { people: [{ account: ANA }] },
+  );
+  const config = { chainId: 84532, paymentPool: node(9).slice(0, 42) as Address } as ReportInput["config"];
+  const files = claimFiles(p, config, 1);
+  assert.deepEqual(files.map((f) => [f.account, f.amount]), [[ANA, "130.000000 USDC"]]); // 50 - 20 + 100
+  const [file] = files;
+  assert.deepEqual(file?.claims.map((c) => [c.pool, c.cumulativeAmount]), [[0, USDC(50)], [1, USDC(100)]]);
+  assert.deepEqual(file?.claims[0]?.proof, p.pools.network.tree?.claims.find((c) => c.account === ANA)?.proof);
+
+  // The transaction makes exactly these claims.
+  const abi = parseAbi([
+    "struct ClaimRequest { uint8 pool; uint256 cumulativeAmount; bytes32[] proof; }",
+    "function claimMany(ClaimRequest[] requests) returns (uint256 total)",
+  ]);
+  assert.equal(file?.transaction.to, config.paymentPool);
+  assert.deepEqual(decodeFunctionData({ abi, data: file?.transaction.data as Hex }).args, [file?.claims]);
+});
+
+test("the report says what to do after posting: check, then send each person only their own file", () => {
+  const events = [payment(at(1, 2), 0n, USDC(2_000))];
+  const text = writeReport(reportInput(1, events, [{ account: ANA }]));
+  const after = text.split("## After posting")[1]?.split("## ")[0] ?? "";
+  assert.match(after, /run the script again.*\n- Then send each person their own file from `claims\/` in this folder, privately \(3 in all\)/);
 });
 
 test("a period adds to the lifetime total", () => {
@@ -198,6 +237,7 @@ function reportInput(period: number, events: PayoutEvent[], people: TestPerson[]
     block: { number: 1, hash: node(1), time: at(2, 2) },
     fileHashes: { payroll: "aa", dormancy: "bb" },
     payout,
+    claimFiles: 3,
     posted: { network: undefined, builder: { root, total, periodEnd: calendar.endTime(period) } },
     topUp: topUpFor(period, events, people),
     staffAccounts: people.flatMap((p) => p.account ?? p.accounts?.map((a) => a.account as Address) ?? []),

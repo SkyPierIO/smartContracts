@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,7 +15,8 @@ import type { Address, Hex } from "viem";
 
 import type { RawLog } from "../src/events.ts";
 import { OPERATOR_ROLE, decodeLogs } from "../src/events.ts";
-import { heldIn, parseDormancy, parsePayroll } from "../src/files.ts";
+import { heldIn, parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
+import { claimFiles } from "../src/claims.ts";
 import { writeFolder } from "../src/folder.ts";
 import { builderTopUp, closedThrough, computePayout, holdFrom } from "../src/payout.ts";
 import type { TestPerson } from "./helpers.ts";
@@ -24,7 +25,7 @@ import { ANA, BEN, CAM, at, calendar, date, dormancyText, node, payrollText, ran
 const POOL: Address = "0x1111111111111111111111111111111111111111";
 const VPN: Address = "0x2222222222222222222222222222222222222222";
 const PEOPLE = [ANA, BEN, CAM];
-const config = JSON.stringify({ paymentPool: POOL, skypierVPN: VPN, period1Start: "2027-01-04" });
+const config = JSON.stringify({ paymentPool: POOL, skypierVPN: VPN, period1Start: "2027-01-04", chainId: 31337, fromBlock: 0, logBlockRange: 1 });
 
 const uint = (n: bigint | number): Hex => numberToHex(n, { size: 32 });
 const topic = (signature: string): Hex => toEventSelector(`event ${signature}`);
@@ -157,7 +158,8 @@ function compute(seed: number) {
   const payout = computePayout(events, parsePayroll(payroll, calendar), parseDormancy(dormancy), calendar, period);
   const out = join(mkdtempSync(join(tmpdir(), "payout-")), "out");
   const chain = { chainId: 31337, block: { number: 0, hash: node(0), time: 0 }, logs };
-  writeFolder(out, { config, payroll, dormancy, chain, period, payout, report: "" });
+  const claims = claimFiles(payout, parseConfig(config), period);
+  writeFolder(out, { config, payroll, dormancy, chain, period, payout, claims, report: "" });
   return { out, payout };
 }
 
@@ -247,4 +249,23 @@ test("the Python check refuses a result that was changed", () => {
     assert.equal(status, 1, what);
     assert.match(stdout, /DIFFERENT/, what);
   }
+  writeFileSync(file, JSON.stringify(good));
+  assert.equal(check(out).status, 0);
+
+  const [first, second] = readdirSync(join(out, "claims")).map((name) => join(out, "claims", name)) as [string, string];
+  const [own, other] = [readFileSync(first, "utf8"), readFileSync(second, "utf8")];
+  const wrong: [string, string][] = [
+    ["someone else's file", other],
+    ["another amount", own.replace(/"amount": "/, '$&1')],
+    ["a changed transaction", own.replace(/"data": "0x(........)/, '"data": "0x00000000')],
+    ["a field that doesn't belong there", own.replace("{", '{ "alsoPaid": [],')],
+  ];
+  for (const [what, text] of wrong) {
+    writeFileSync(first, text);
+    const { status, stdout } = check(out);
+    assert.equal(status, 1, what);
+    assert.match(stdout, /DIFFERENT {2}claim file of/, what);
+  }
+  rmSync(first);
+  assert.match(check(out).stdout, /DIFFERENT {2}who gets a claim file/);
 });

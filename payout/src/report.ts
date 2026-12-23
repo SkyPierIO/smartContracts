@@ -18,6 +18,8 @@ export type ReportInput = {
   block: ChainData["block"];
   fileHashes: { payroll: string; dormancy: string };
   payout: Payout;
+  /** How many people have something to claim, so how many files there are in `claims/`. */
+  claimFiles: number;
   /** The roots on-chain now, and the end of the period each covers. */
   posted: Record<PoolName, PostedRoot | undefined>;
   topUp: BuilderTopUp;
@@ -46,6 +48,13 @@ export function writeReport(input: ReportInput): string {
     list(warnings(input), "Nothing unusual found."),
     "## What the Safe posts",
     ...POOL_NAMES.map((name) => toPost(name, payout)),
+    "## After posting",
+    list([
+      "Once it is in a finalized block, run the script again into a new folder, with this one as `--previous`, to check " +
+        "that every value was posted right.",
+      `Then send each person their own file from \`claims/\` in this folder, privately (${input.claimFiles} in all). ` +
+        "Never send anyone `result.json`, this report or someone else's file.",
+    ]),
     "## Overpaid accounts",
     overpaid(payout),
     ...periodSections(input),
