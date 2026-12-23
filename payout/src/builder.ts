@@ -38,7 +38,9 @@ export type BuilderPeriod = {
  * and never close the gap.
  *
  * Rounding: regular pay is one division per person, rounded down. In a shortfall each person gets
- * owed × available ÷ all owed, rounded down. A bonus is the pot × weight ÷ all weights, rounded down.
+ * owed × available ÷ all owed, rounded down. A bonus is the pot × weight ÷ all weights, rounded down. What rounding
+ * leaves of a shortfall stays in the pool and pays nobody later. If the next period could spend it, one more base unit
+ * from an outsider could shift it and lower someone's total.
  */
 export function builderPeriod(
   { fromClients, topUps }: BuilderMoney,
@@ -73,6 +75,7 @@ export function builderPeriod(
     regular: shortfall > 0n ? (due * available) / owed : due,
     bonus: totalWeight > 0n ? (pot * weight) / totalWeight : 0n,
   }));
+  if (shortfall > 0n) return { available, held, owed, shortfall, people, left: 0n, topUpsLeft: held };
   const paid = sum(people.map((p) => p.regular + p.bonus));
   const topUpsUsed = paid > fromClients ? paid - fromClients : 0n;
   const left = fromClients - (paid - topUpsUsed);

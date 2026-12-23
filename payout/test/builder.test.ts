@@ -130,10 +130,24 @@ test("shortfall: everyone gets the same percentage, no bonuses, and nothing is c
 });
 
 test("shortfall rounding: each amount is rounded down and the remainder stays in the pool", () => {
-  // Three people owed 1,440 each share 100 USDC: 33.333333 each, and 0.000001 is left.
-  const p = one(100, [{ account: ANA }, { account: BEN }, { account: CAM }]);
+  // Three people owed 1,440 each share 100 USDC: 33.333333 each. The 0.000001 left pays nobody later.
+  const p = run(2, [pay(1, 100), pay(2, 100)], { people: [{ account: ANA }, { account: BEN }, { account: CAM }] });
   assert.deepEqual(builder(p, 1)[CAM], [33_333_333n, 0n]);
-  assert.equal(p.periods[0]?.builder.left, 1n);
+  assert.equal(p.periods[0]?.builder.left, 0n);
+  assert.equal(p.periods[1]?.builder.available, USDC(100));
+});
+
+test("money added while two periods are open never lowers what anyone gets", () => {
+  // ANA, BEN and CAM share a shortfall 1 : 1 : 3. The pool gets 4 base units in period 1 and 3 in period 2.
+  // Period 1: 4 x 3/5 = 2.4 for CAM and 0.8 for each of the others. Period 2: 1.8 and 0.6.
+  const people = [{ account: ANA }, { account: BEN }, { account: CAM, level: "3.000" }];
+  const events = [payment(at(1, 2), 0n, 4n), payment(at(2, 2), 0n, 3n)];
+  const before = run(2, events, { people });
+  assert.deepEqual(before.periods.map((p) => p.builder.people.map((x) => x.regular)), [[0n, 0n, 2n], [0n, 0n, 1n]]);
+  // One more unit fills period 1 to 5: exactly 1, 1 and 3. If period 2 could spend what period 1 left over before,
+  // it would now have 2 units less, and CAM's total would go down from 5 to 4.
+  const after = run(2, [...events, topUp(at(3, 1), "builder", 1n)], { people });
+  assert.deepEqual(after.periods.map((p) => p.builder.people.map((x) => x.regular)), [[1n, 1n, 3n], [0n, 0n, 1n]]);
 });
 
 test("nobody has bonus weight: the pot stays for the next period", () => {

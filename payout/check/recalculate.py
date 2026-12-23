@@ -321,6 +321,9 @@ def recalculate(folder):
         # Pay comes out of client money first; only what that can't cover comes out of the top-ups.
         after = client_money - sum(regular + bonus for _, regular, bonus in people.values())
         client_money, reserve = max(0, after), reserve + min(0, after)
+        # What rounding leaves of a shortfall stays in the pool and pays nobody.
+        if shortfall > 0:
+            client_money, reserve = 0, held
         compare.same(f"period {period}, client money left", int(script["builder"]["left"]), client_money)
         compare.same(f"period {period}, top-ups left", int(script["builder"]["topUpsLeft"]), reserve)
 

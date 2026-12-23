@@ -249,6 +249,28 @@ test("doing once what the report asks for closes every gap, on the same 60 histo
   for (const [what, count] of Object.entries(seen)) assert.ok(count >= 3, `only ${count} histories have: ${what}`);
 });
 
+test("money from an outsider never lowers what anyone can claim, on 300 random histories", () => {
+  let raised = 0;
+  for (let seed = 1; seed <= 300; ++seed) {
+    const period = 1 + (seed % 4);
+    const { logs, payroll, dormancy } = history(seed, period);
+    const events = decodeLogs(logs, { paymentPool: POOL, skypierVPN: VPN });
+    const total = (extra: bigint) => {
+      const topUp = { time: at(period + 2, 1), name: "topUp", pool: "builder", amount: extra } as const;
+      return computePayout([...events, topUp], parsePayroll(payroll, calendar), parseDormancy(dormancy), calendar, period).pools.builder;
+    };
+    const before = total(0n);
+    for (const extra of [1n, 3n, 1_000_003n]) {
+      const after = new Map(total(extra).accounts.map((a) => [a.account, a.cumulative]));
+      for (const { account, cumulative } of before.accounts) {
+        assert.ok((after.get(account) ?? 0n) >= cumulative, `seed ${seed}: ${extra} more lowers ${account}`);
+        if ((after.get(account) ?? 0n) > cumulative) ++raised;
+      }
+    }
+  }
+  assert.ok(raised > 50, `only ${raised} amounts changed at all`);
+});
+
 test("the Python check refuses a result that was changed", () => {
   const { out } = compute(3);
   const file = join(out, "result.json");

@@ -107,7 +107,7 @@ It starts from period 1 on every run, so correcting a file also corrects past pe
 3. Work out each period's Network Pool shares, then its Builder Pool regular pay and bonuses.
 4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover. If nobody has ever earned anything from a pool, there is no root to post. If a root was already posted by mistake, the script makes an empty one that replaces it, because the old one would keep paying.
 
-All money is in whole base units (0.000001 USDC). There are four roundings, all down, one per person each time. The remainders stay in the pool.
+All money is in whole base units (0.000001 USDC). There are four roundings, all down, one per person each time. The remainders stay in the pool. After a shortfall, the remainder (a few base units) pays nobody later: otherwise one more base unit from anyone could shift it between periods and lower someone's total.
 
 | Amount | Calculation, before rounding down |
 | --- | --- |

@@ -89,8 +89,8 @@ export type BuilderTopUp = {
 /**
  * A top-up made now pays the regular pay of periods without a root first, oldest first. So money for overpaid accounts
  * must also be held in the payroll file; otherwise the Safe would have to fund the whole payroll before any of it
- * covers them. The part for regular pay is found by adding what is missing and calculating again until nothing is:
- * filling one period moves its rounding remainder, which can change the next one by a few base units.
+ * covers them. The part for regular pay is found by adding what is missing and calculating again until nothing is: a
+ * hold that has no money yet takes what is added for regular pay first.
  */
 export function builderTopUp(
   events: PayoutEvent[],
@@ -110,13 +110,10 @@ export function builderTopUp(
   let overpaid: BuilderTopUp["overpaid"];
   let result = compute(0n, undefined);
   if (result.pools.builder.topUpNeeded > 0n) {
-    // Hold all that is still to be recovered. Client money can't stand in for it: the next period spends that.
+    // Hold all that is still to be recovered. Top-ups left in the pool count towards it. Client money can't stand in for
+    // it: the next period spends that.
     const toRecover = sum(result.pools.builder.accounts.map((a) => a.toRecover));
-    // Top-ups already in the pool count towards it. But if regular pay fell short, all that is left besides held money
-    // is a rounding remainder, and holding that would lower someone's pay by a base unit.
-    const open = result.periods.slice(closed);
-    const short = open.some((p) => p.builder.shortfall > 0n);
-    const inPool = (short ? open[0]?.builder.held : result.periods.at(-1)?.builder.topUpsLeft) ?? 0n;
+    const inPool = result.periods.at(-1)?.builder.topUpsLeft ?? 0n;
     overpaid = { amount: toRecover - inPool, hold: { fromPeriod: closed + 1, amount: toRecover } };
     result = compute(overpaid.amount, overpaid.hold);
   }

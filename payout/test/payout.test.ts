@@ -215,8 +215,9 @@ test("23.68 overpaid while the pool is short: the Safe adds 23.68, not the whole
   const p = run(2, paid, { people, held });
   assert.equal(p.pools.builder.topUpNeeded, 0n);
   assert.deepEqual(p.periods[1]?.builder.people, run(2, events, { people }).periods[1]?.builder.people);
-  // Without the line in the payroll file, the money goes to ANA's regular pay and the gap stays.
-  assert.equal(run(2, paid, { people }).pools.builder.topUpNeeded, 23_684_211n);
+  // Without the line in the payroll file, the money goes to ANA's regular pay and the gap stays. She then has 73.684210
+  // and 123.684211, and BEN 50. That is 247.368421, and the pool got 223.684211.
+  assert.equal(run(2, paid, { people }).pools.builder.topUpNeeded, 23_684_210n);
   // It stays held in a later short period, until an entry frees it.
   const later = [...paid, posted(at(3, 2), "builder", 2), payment(at(3, 3), 0n, USDC(100))];
   assert.equal(run(3, later, { people, held }).periods[2]?.builder.people[0]?.regular, USDC(100));
