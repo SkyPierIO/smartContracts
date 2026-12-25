@@ -5,8 +5,8 @@
  *     [--previous <folder of the last period's final run>]
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { BaseError, createPublicClient, http } from "viem";
@@ -129,13 +129,18 @@ function notOlderThan(posted: Record<PoolName, PostedRoot | undefined>, calendar
   }
 }
 
-const REPO = join(import.meta.dirname, "../..");
+const REPO = realpathSync(join(import.meta.dirname, "../.."));
 
 /** This repo is public. Pay data inside it is one `git add .` away from being published. */
 function outsideRepo(path: string, name: string): string {
-  const fromRepo = relative(REPO, resolve(path));
+  const fromRepo = relative(REPO, realPath(resolve(path)));
   if (isAbsolute(fromRepo) || fromRepo.split(sep)[0] === "..") return path;
   throw new Error(`${name}: ${path} is inside the public repo. Pay data belongs in the private repo, in another folder`);
+}
+
+/** The path without symbolic links, also if its last part doesn't exist yet. */
+function realPath(path: string): string {
+  return existsSync(path) ? realpathSync(path) : join(realPath(dirname(path)), basename(path));
 }
 
 function required(value: string | undefined, name: string): string {

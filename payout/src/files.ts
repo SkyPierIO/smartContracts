@@ -45,7 +45,7 @@ export type Payroll = { baseRates: BaseRate[]; people: Person[]; heldForOverpaid
 export type Dormancy = Map<number, Set<Hex>>;
 
 export function parseConfig(text: string): Config {
-  const o = object(JSON.parse(text), "config", [
+  const o = object(json(text, "config"), "config", [
     "chainId",
     "paymentPool",
     "skypierVPN",
@@ -64,7 +64,7 @@ export function parseConfig(text: string): Config {
 }
 
 export function parsePayroll(text: string, calendar: Calendar): Payroll {
-  const o = object(JSON.parse(text), "payroll", ["format", "baseRates", "people"], ["heldForOverpaid"]);
+  const o = object(json(text, "payroll"), "payroll", ["format", "baseRates", "people"], ["heldForOverpaid"]);
   if (o.format !== "skypier-payroll-1") throw new Error("payroll: format must be skypier-payroll-1");
 
   const baseRates = array(o.baseRates, "baseRates").map((value, i) => {
@@ -99,7 +99,7 @@ export function parsePayroll(text: string, calendar: Calendar): Payroll {
 }
 
 export function parseDormancy(text: string): Dormancy {
-  const o = object(JSON.parse(text), "dormancy", ["format", "days"]);
+  const o = object(json(text, "dormancy"), "dormancy", ["format", "days"]);
   if (o.format !== "skypier-dormancy-1") throw new Error("dormancy: format must be skypier-dormancy-1");
   const dormancy: Dormancy = new Map();
   array(o.days, "days").forEach((value, i) => {
@@ -214,6 +214,16 @@ function checksummed(value: unknown, at: string): Address {
   const account = address(value, at);
   if (value !== account) throw new Error(`${at} must have its capital letters, the way a wallet shows it`);
   return account;
+}
+
+/** Three files are edited by hand, so a typing mistake must say which one it is in. */
+function json(text: string, file: string): unknown {
+  if (text.startsWith("\uFEFF")) throw new Error(`${file}: the file starts with a byte order mark. Save it as plain UTF-8`);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${file}: this is not valid JSON. ${(error as Error).message}`);
+  }
 }
 
 function object(value: unknown, at: string, required: string[], optional: string[] = []): Record<string, unknown> {

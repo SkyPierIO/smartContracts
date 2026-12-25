@@ -86,6 +86,14 @@ test("payroll: amounts held for overpaid accounts are optional and in period ord
   assert.throws(payroll(empty), /heldForOverpaid must be a list/);
 });
 
+test("a typing mistake says which file it is in", () => {
+  const files = { config: parseConfig, dormancy: parseDormancy, payroll: (text: string) => parsePayroll(text, calendar) };
+  for (const [name, parse] of Object.entries(files)) {
+    assert.throws(() => parse('{ "format": "x", }'), new RegExp(`^Error: ${name}: this is not valid JSON\\. .*position`));
+    assert.throws(() => parse('\uFEFF{ "format": "x" }'), new RegExp(`^Error: ${name}: the file starts with a byte order mark`));
+  }
+});
+
 test("dormancy list: ids and dates must be valid, and an entry appears once", () => {
   const entry = { nodeId: node(1), date: date(1, 5) };
   assert.equal(parseDormancy(dormancyText([entry])).size, 1);

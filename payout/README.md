@@ -33,11 +33,13 @@ Then:
 
 1. Read `report.md`. "Read this before signing" lists shortfalls, needed top-ups, changed past amounts and anyone missing from the payroll file. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
-2. The second admin runs both commands too, **with another RPC provider**, and compares the roots. See "Limits" for why.
-3. The Safe calls `setMerkleRoot` for each pool with the values in the report. Before signing, the second admin compares what the Safe shows with their own report.
+2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
+   - Use another folder name, such as `period-3-second`, and don't commit it. Otherwise git refuses to pull the first admin's `period-3` later.
+   - If the roots differ, look at "Read up to finalized block" in both reports first: a top-up or a claim in between can change them. Both run again, at about the same time. If they still differ, post nothing and find out why.
+3. The Safe calls `setMerkleRoot` for each pool with the values in the report, both in one transaction. Before signing, the second admin compares what the Safe shows with their own report.
 4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If money arrived between your run and the posting, it says "The previous folder was posted right" and gives new roots: post those too, or leave the difference to the next payout. If a value was copied wrong or a root is missing, it says that what is on-chain isn't what the folder says. Post that folder's values again.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
-6. Commit the posted folder to the private repo. The next payout needs it.
+6. Commit the posted folder to the private repo, and only that one. The next payout needs it.
 
 | File it writes | Holds |
 | --- | --- |

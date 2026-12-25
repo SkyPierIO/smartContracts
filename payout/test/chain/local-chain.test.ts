@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -317,6 +317,11 @@ test("pay data inside this public repo is refused, and an RPC address is never s
   ] as const) {
     assert.match(start({ [flag]: path }), new RegExp(`${flag}: .* is inside the public repo`));
   }
+  // Also through a link to this folder.
+  const link = join(folder, "link");
+  symlinkSync(process.cwd(), link);
+  assert.match(start({ "--payroll": join(link, "examples/payroll.example.json") }), /--payroll: .* is inside the public repo/);
+  assert.match(start({ "--out": join(link, "new-folder") }), /--out: .* is inside the public repo/);
   for (const url of ["rpc.example.com/KEY", "wss://rpc.example.com/KEY", "https://"]) {
     assert.equal(start({}, url), "Stopped: RPC_URL must start with https://\n");
   }
