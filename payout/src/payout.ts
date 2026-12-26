@@ -5,7 +5,7 @@ import type { Address } from "viem";
 import type { BuilderMoney, BuilderPeriod } from "./builder.ts";
 import { builderPeriod, sum } from "./builder.ts";
 import type { Calendar } from "./calendar.ts";
-import { formatTime } from "./calendar.ts";
+import { DAY_SECONDS, PERIOD_DAYS, formatTime } from "./calendar.ts";
 import type { PayoutEvent, PoolName } from "./events.ts";
 import type { Dormancy, Hold, Payroll } from "./files.ts";
 import { heldIn } from "./files.ts";
@@ -81,19 +81,31 @@ export function computePayout(
 
 /** Money for the Builder Pool, and the `heldForOverpaid` entry it needs. No entry if the payroll file is right already. */
 export type TopUp = { amount: bigint; hold: Hold | undefined };
+export type Cover = TopUp & {
+  /** The file holds too little, so the next period would spend what covers overpaid accounts. */
+  tooLow: boolean;
+  /** How much more regular pay the new entry pays, if the file holds too much. */
+  morePay: bigint;
+};
 
 /** What the Safe can add to the Builder Pool now. The two are alternatives: `regularPay` includes `overpaid`. */
 export type BuilderTopUp = {
-  /** Holds exactly what is still to be recovered, and changes nobody's pay. Undefined if the pool and the file do so already. */
-  overpaid: TopUp | undefined;
+  /** Covers overpaid accounts without lowering anyone's pay. Undefined if the pool and the file do so already. */
+  overpaid: Cover | undefined;
   /** Pays regular pay in full in every period without a root. Undefined if none is short. `parts` is what each needs. */
   regularPay: (TopUp & { parts: { period: number; amount: bigint }[] }) | undefined;
 };
 
+/** Less than this isn't worth another run. Otherwise a tiny top-up from anyone would ask for one. */
+const CENT = 10_000n;
+
 /**
  * A top-up made now pays the regular pay of periods without a root first, oldest first. So money for overpaid accounts
  * must also be held in the payroll file; otherwise the Safe would have to fund the whole payroll before any of it
- * covers them. Full regular pay can itself recover some of what was overpaid, so then less has to be held.
+ * covers them.
+ *
+ * The amounts don't count on what rounding leaves in the pool. One more base unit from anyone can turn such a remainder
+ * into pay, and the contract would then refuse the root.
  */
 export function builderTopUp(
   events: PayoutEvent[],
@@ -102,60 +114,105 @@ export function builderTopUp(
   calendar: Calendar,
   period: number,
   now: number,
+  worthARun = CENT,
 ): BuilderTopUp {
   const first = closedThrough(events, calendar) + 1; // The first period without a root.
-  const toRecover = ({ pools }: Payout) => sum(pools.builder.accounts.map((a) => a.toRecover));
-  const topUp = (amount: bigint, held: bigint): TopUp => {
-    const isHeld = payroll.heldForOverpaid.every((h) => h.fromPeriod < first || h.amount === held);
-    return { amount, hold: isHeld && heldIn(payroll, first) === held ? undefined : { fromPeriod: first, amount: held } };
-  };
-
-  const result = computePayout(events, payroll, dormancy, calendar, period);
-  // Top-ups left in the pool count, also those that arrived after `period`. Client money can't stand in for them, because
-  // the next period spends it.
-  const later = first > period ? sum(incomePerPeriod(events, calendar, first).slice(period).map((i) => i.builder.topUps)) : 0n;
-  const inPool = (result.periods.at(-1)?.builder.topUpsLeft ?? 0n) + later;
   const compute = (held: bigint, amount: bigint) => {
     const added: PayoutEvent = { time: now, name: "topUp", pool: "builder", amount };
     const file = { ...payroll, heldForOverpaid: holdFrom(payroll, { fromPeriod: first, amount: held }) };
     return computePayout([...events, added], file, dormancy, calendar, period);
   };
-  const open = result.periods.slice(first - 1);
-  const short = open.some((p) => p.builder.shortfall > 0n);
+  // What arrived for later periods: client money belongs to them, top-ups can still be held.
+  const later = incomePerPeriod(events, calendar, Math.max(first, calendar.periodOfTime(now)))
+    .slice(period)
+    .map((i) => i.builder);
+  const openPeriods = ({ periods }: Payout) => periods.slice(first - 1).map((p) => p.builder);
+  const isShort = (payout: Payout) => openPeriods(payout).some((p) => p.shortfall > 0n);
+  const earned = ({ pools }: Payout) => sum(pools.builder.accounts.map((a) => a.earned));
+  const toRecover = ({ pools }: Payout) => sum(pools.builder.accounts.map((a) => a.toRecover));
+  const topUpsLeft = ({ periods }: Payout) =>
+    (periods.at(-1)?.builder.topUpsLeft ?? 0n) + sum(later.map((l) => l.topUps));
+  /** How much more all lifetime totals, and the client money the next period spends, are than the pool has received. */
+  const gap = ({ periods, pools: { builder } }: Payout) =>
+    builder.total + (periods.at(-1)?.builder.left ?? 0n) + sum(later.map((l) => l.fromClients)) - builder.received;
+  const next = heldIn(payroll, period + 1);
+  const small = worthARun + BigInt(payroll.people.length * period); // A unit per person and period can be rounding.
+  const tooLittleHeld = (payout: Payout) => topUpsLeft(payout) + gap(payout) - next >= small;
+  const topUp = (amount: bigint, held: bigint): TopUp => {
+    const isHeld = payroll.heldForOverpaid.every((h) => h.fromPeriod < first || h.amount === held);
+    return { amount, hold: isHeld && heldIn(payroll, first) === held ? undefined : { fromPeriod: first, amount: held } };
+  };
+
+  let result = computePayout(events, payroll, dormancy, calendar, period);
+  const isWrong = gap(result) > 0n || tooLittleHeld(result);
+  const holds = result.periods.slice(first - 1).map((p) => heldIn(payroll, p.period));
+  const highest = holds.reduce(max, 0n);
+  // The new entry holds one amount in all these periods. If the file holds less in a later one, that moves money between
+  // periods. So then only a wrong file is changed, starting from its highest amount.
+  const falls = holds.some((h, i) => h < (holds[i - 1] ?? 0n));
+  if (isWrong && falls) result = compute(highest, 0n);
   const excess = toRecover(result);
-  let held = excess;
-  if (short && excess <= inPool && open.some((p) => heldIn(payroll, p.period) > excess)) {
-    // Money held for longer than needed is free for regular pay. That also pays the overpaid accounts, so then even less
-    // has to be held. Look for the amount where both agree; otherwise every run would ask for a slightly lower one.
-    let tooLow = -1n;
-    while (held - tooLow > 1n) {
-      const middle = (held + tooLow) / 2n;
-      if (toRecover(compute(middle, 0n)) <= middle) held = middle;
-      else tooLow = middle;
+  const missing = gap(result) > 0n ? excess - topUpsLeft(result) : 0n;
+
+  let overpaid: BuilderTopUp["overpaid"];
+  if (isWrong) overpaid = { ...topUp(missing, excess), tooLow: missing === 0n, morePay: 0n };
+  if (isShort(result) && (isWrong || !falls)) {
+    // Holding less pays people more, and never less, so the gap only grows. Look for the least that leaves none. Everyone
+    // who isn't overpaid can still get one base unit more per period from someone else's top-up, so leave room for that.
+    const room = (payout: Payout) => {
+      const over = new Set(payout.pools.builder.accounts.filter((a) => a.toRecover > 0n).map((a) => a.account));
+      return BigInt(openPeriods(payout).flatMap((p) => p.people).filter((p) => !over.has(p.account)).length);
+    };
+    const start = isWrong ? excess : min(highest, topUpsLeft(compute(highest, 0n)));
+    const enough = (h: bigint) => {
+      const payout = compute(h, missing);
+      return gap(payout) + room(payout) <= 0n;
+    };
+    // If nobody is overpaid any more once all is freed, nothing has to be held.
+    const least = toRecover(compute(0n, missing)) === 0n ? 0n : lowest(-1n, start, enough);
+    const best = compute(least, missing);
+    const morePay = earned(best) - earned(result);
+    if (morePay >= worthARun) {
+      const rounded = min(start, ((least + worthARun - 1n) / worthARun) * worthARun);
+      const held = isShort(best) ? rounded : max(least, toRecover(best));
+      overpaid = { ...topUp(missing, held), tooLow: missing === 0n && held - next >= small, morePay };
     }
   }
-  const cover = topUp(excess > inPool ? excess - inPool : 0n, held);
-  const overpaid = cover.amount > 0n || cover.hold !== undefined ? cover : undefined;
-  if (!short) return { overpaid, regularPay: undefined };
+  // Nothing to gain now, but a line that is too high would also swallow a later top-up for regular pay.
+  if (overpaid === undefined && next - excess >= small) {
+    const fromPeriod = holds.every((h) => h === highest && h >= excess) ? first : period + 1;
+    overpaid = { amount: 0n, hold: { fromPeriod, amount: excess }, tooLow: false, morePay: 0n };
+  }
+  if (!isShort(result)) return { overpaid, regularPay: undefined };
 
   // With all the pay these periods owe added and nothing held, everyone is paid in full. That shows what full pay takes.
-  const added = sum(open.map((p) => p.builder.owed));
+  const added = sum(openPeriods(result).map((p) => p.owed));
   const full = compute(0n, added);
-  const paid = full.periods.slice(first - 1);
   const stillToRecover = toRecover(full);
   // The top-ups there already cover overpaid accounts first, then the oldest period.
-  const before = (paid.at(-1)?.builder.topUpsLeft ?? 0n) + sum(paid.map((p) => p.builder.topUpsUsed)) - added;
-  let spare = before - stillToRecover;
-  let amount = spare < 0n ? -spare : 0n;
+  const before = topUpsLeft(full) + sum(openPeriods(full).map((p) => p.topUpsUsed)) - added;
+  let spare = max(0n, before - stillToRecover);
   const parts: { period: number; amount: bigint }[] = [];
-  for (const { period: p, builder } of paid) {
-    const free = spare > 0n ? spare : 0n;
-    if (builder.topUpsUsed > free) parts.push({ period: p, amount: builder.topUpsUsed - free });
-    spare = free - builder.topUpsUsed;
-  }
-  amount += sum(parts.map((p) => p.amount));
+  openPeriods(full).forEach(({ topUpsUsed }, i) => {
+    if (topUpsUsed > spare) parts.push({ period: first + i, amount: topUpsUsed - spare });
+    spare = max(0n, spare - topUpsUsed);
+  });
+  const amount = max(0n, stillToRecover - before) + sum(parts.map((p) => p.amount));
   return { overpaid, regularPay: { ...topUp(amount, stillToRecover), parts } };
 }
+
+/** The lowest number above `below` that is good. `from` is good, and so is every number between it and the lowest. */
+function lowest(below: bigint, from: bigint, good: (n: bigint) => boolean): bigint {
+  while (from - below > 1n) {
+    const middle = (from + below) / 2n;
+    if (good(middle)) from = middle;
+    else below = middle;
+  }
+  return from;
+}
+
+const max = (a: bigint, b: bigint): bigint => (a > b ? a : b);
+const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 
 /** The payroll file's holds with `hold` in place of any from its period on. */
 export function holdFrom(payroll: Payroll, hold: Hold): Hold[] {
@@ -171,11 +228,12 @@ export function closedThrough(events: PayoutEvent[], calendar: Calendar): number
 }
 
 /**
- * The last period a root covers. The Safe types the period end by hand, and the contract accepts any time. One that isn't
- * the end of a period stands for the period it falls in, or for the last one that was over when the root was posted.
+ * The last period a root covers. The Safe types the period end by hand, and the contract accepts any time, so a wrong one
+ * stands for the nearest period end that was over when the root was posted.
  */
 function coveredBy({ time, periodEnd }: { time: number; periodEnd: number }, calendar: Calendar): number {
-  return Math.min(calendar.periodOfTime(periodEnd - 1), calendar.periodOfTime(time) - 1);
+  const nearest = Math.round((periodEnd - calendar.startTime(1)) / (PERIOD_DAYS * DAY_SECONDS));
+  return Math.min(Math.max(1, nearest), calendar.periodOfTime(time) - 1);
 }
 
 /** What each period adds to each pool's payouts. Network Pool top-ups are not shared out in the MVP. */

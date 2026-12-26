@@ -11,6 +11,7 @@ import { claimFiles } from "../src/claims.ts";
 import type { PayoutEvent } from "../src/events.ts";
 import { parseDormancy, parsePayroll } from "../src/files.ts";
 import { whyPause } from "../src/pause.ts";
+import type { BuilderTopUp, TopUp } from "../src/payout.ts";
 import { builderTopUp, closedThrough } from "../src/payout.ts";
 import { changesSince, checkNoneLost } from "../src/previous.ts";
 import type { ReportInput } from "../src/report.ts";
@@ -21,6 +22,7 @@ import type { TestHold, TestPerson } from "./helpers.ts";
 import {
   ANA,
   BEN,
+  CAM,
   USDC,
   activeFrom,
   at,
@@ -210,7 +212,7 @@ test("23.68 overpaid while the pool is short: the Safe adds 23.68, not the whole
     payment(at(2, 3), 0n, USDC(100)),
   ];
   const { overpaid } = topUpFor(2, events, people);
-  assert.deepEqual(overpaid, { amount: 23_684_211n, hold: { fromPeriod: 2, amount: 23_684_211n } });
+  assert.deepEqual(money(overpaid), { amount: 23_684_211n, hold: { fromPeriod: 2, amount: 23_684_211n } });
 
   const paid = [...events, topUp(at(3, 1), "builder", 23_684_211n)];
   const held = [{ fromPeriod: 2, usdc: "23.684211" }];
@@ -237,7 +239,7 @@ test("money already in the pool lowers what the Safe is asked to add", () => {
     claimed(at(2, 2), "builder", BEN, USDC(300)),
     payment(at(2, 3), 0n, USDC(1_440)),
   ];
-  assert.deepEqual(topUpFor(2, events, [{ account: ANA }]).overpaid, {
+  assert.deepEqual(money(topUpFor(2, events, [{ account: ANA }]).overpaid), {
     amount: USDC(200),
     hold: { fromPeriod: 2, amount: USDC(300) },
   });
@@ -254,6 +256,10 @@ test("the same events in the same files give the same roots, also after a later 
 });
 
 const asJson = (value: unknown) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v));
+
+/** The amount and the line of a top-up. */
+const money = (step: TopUp | undefined) => step && { amount: step.amount, hold: step.hold };
+const steps = ({ overpaid, regularPay }: BuilderTopUp) => ({ overpaid: money(overpaid), regularPay });
 
 const topUpFor = (period: number, events: PayoutEvent[], people: TestPerson[], held?: TestHold[]) =>
   builderTopUp(
@@ -320,7 +326,7 @@ test("nobody paid in period 1, so it has no root: the report asks for both perio
   // ANA is owed 1,440 for each period. Clients paid 440 in period 2. A top-up fills period 1 first.
   const events = [payment(at(2, 2), 0n, USDC(440))];
   const people = [{ account: ANA }];
-  assert.deepEqual(topUpFor(2, events, people), {
+  assert.deepEqual(steps(topUpFor(2, events, people)), {
     overpaid: undefined,
     regularPay: {
       amount: USDC(2_440),
@@ -346,7 +352,7 @@ test("someone overpaid is owed regular pay: one top-up pays it in full, and that
     posted(at(2, 1), "builder", 1),
     claimed(at(2, 2), "builder", ANA, USDC(1_440)),
   ];
-  assert.deepEqual(topUpFor(2, events, people), {
+  assert.deepEqual(steps(topUpFor(2, events, people)), {
     overpaid: { amount: USDC(720), hold: { fromPeriod: 2, amount: USDC(720) } },
     regularPay: { amount: USDC(2_880), hold: undefined, parts: [{ period: 2, amount: USDC(2_880) }] },
   });
@@ -354,7 +360,7 @@ test("someone overpaid is owed regular pay: one top-up pays it in full, and that
   assert.deepEqual([inFull.total, inFull.received, inFull.topUpNeeded], [USDC(4_320), USDC(4_320), 0n]);
   // After the first top-up, 2,160 more pays everyone, if the hold is lowered to 0.
   const covered = [...events, topUp(at(3, 1), "builder", USDC(720))];
-  assert.deepEqual(topUpFor(2, covered, people, [{ fromPeriod: 2, usdc: "720" }]), {
+  assert.deepEqual(steps(topUpFor(2, covered, people, [{ fromPeriod: 2, usdc: "720" }])), {
     overpaid: undefined,
     regularPay: { amount: USDC(2_160), hold: { fromPeriod: 2, amount: 0n }, parts: [{ period: 2, amount: USDC(2_160) }] },
   });
@@ -371,15 +377,32 @@ test("correcting a posted period: a top-up that arrived since then counts, and c
   ];
   const people = [{ account: ANA }];
   const hold = { fromPeriod: 2, amount: USDC(600) };
-  assert.deepEqual(topUpFor(1, [...base, topUp(at(2, 3), "builder", USDC(500))], people).overpaid, { amount: USDC(100), hold });
+  assert.deepEqual(money(topUpFor(1, [...base, topUp(at(2, 3), "builder", USDC(500))], people).overpaid), { amount: USDC(100), hold });
   // Period 2's clients paid as much as is missing, or a bit less: either way that money belongs to period 2.
   for (const [paid, refused] of [[600_000_000n, false], [599_999_999n, true]] as const) {
     const events = [...base, payment(at(2, 3), 0n, paid)];
-    assert.deepEqual(topUpFor(1, events, people).overpaid, { amount: USDC(600), hold });
+    assert.deepEqual(money(topUpFor(1, events, people).overpaid), { amount: USDC(600), hold });
     const input = reportInput(1, events, people);
     assert.equal(input.payout.pools.builder.topUpNeeded > 0n, refused);
     assert.match(warnings(input).join("\n"), refused ? /contract will refuse this root/ : /accepts this root, but the next payout spends/);
   }
+});
+
+test("client money that waits for the next period doesn't cover overpaid accounts", () => {
+  // ANA was laid off in period 1 and is still paid 1,440. Clients paid 2,000 in period 2, and nobody can get a bonus, so
+  // 560 waits for period 3. BEN has claimed 500 that he never earned. The contract accepts the root, thanks to the 560.
+  const people = [{ account: ANA, departure: { date: date(1, 14), type: "layoff" } }];
+  const events = [
+    payment(at(1, 2), 0n, USDC(1_440)),
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", BEN, USDC(500)),
+    payment(at(2, 3), 0n, USDC(2_000)),
+  ];
+  assert.equal(run(2, events, { people }).pools.builder.topUpNeeded, 0n);
+  assert.deepEqual(steps(topUpFor(2, events, people)), {
+    overpaid: { amount: USDC(500), hold: { fromPeriod: 2, amount: USDC(500) } },
+    regularPay: undefined,
+  });
 });
 
 test("the line for overpaid accounts is forgotten: the report asks for it, not for the money again", () => {
@@ -393,17 +416,71 @@ test("the line for overpaid accounts is forgotten: the report asks for it, not f
     topUp(at(3, 1), "builder", USDC(940)),
   ];
   const line = { amount: 0n, hold: { fromPeriod: 2, amount: USDC(500) } };
-  assert.deepEqual(topUpFor(2, events, people), { overpaid: line, regularPay: undefined });
+  assert.deepEqual(steps(topUpFor(2, events, people)), { overpaid: line, regularPay: undefined });
   const input = { ...reportInput(2, events, people), posted: { network: undefined, builder: undefined } };
-  assert.match(warnings(input).join("\n"), /500\.000000 USDC is still to be recovered.*`\{ "fromPeriod": 2, "usdc": "500\.000000" \}`/);
+  assert.match(warnings(input).join("\n"), /must hold 500\.000000 USDC for overpaid accounts, but it holds less.*`\{ "fromPeriod": 2, "usdc": "500\.000000" \}`/);
+  // Until then, nothing may be posted.
+  const report = writeReport(input);
+  assert.match(report, /\*\*Nothing from this run\.\*\* `heldForOverpaid` in the payroll file must be raised first/);
+  assert.doesNotMatch(report, /setMerkleRoot|## After posting/);
   assert.deepEqual(topUpFor(2, events, people, [{ fromPeriod: 2, usdc: "500" }]), { overpaid: undefined, regularPay: undefined });
+});
+
+test("a tiny top-up from an outsider can't hold up a payout", () => {
+  // ANA, BEN and CAM are owed 1,440 each for period 2 and clients paid 100: 33.333333 each, and 0.000001 is left over.
+  // ANA claimed 1,540 for period 1, 100 too much, so 66.666667 is still to be recovered. The contract would accept
+  // 66.666666, because of what is left over. But then 0.000002 from anyone gives each 0.000001 more, and it refuses.
+  const people = [ANA, BEN, CAM].map((account) => ({ account }));
+  const events = [
+    payment(at(1, 2), 0n, USDC(4_320)),
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", ANA, USDC(1_540)),
+    payment(at(2, 3), 0n, USDC(100)),
+  ];
+  const needed = 66_666_667n;
+  assert.deepEqual(money(topUpFor(2, events, people).overpaid), { amount: needed, hold: { fromPeriod: 2, amount: needed } });
+  const held = [{ fromPeriod: 2, usdc: "66.666667" }];
+  const refused = (amount: bigint, extra: bigint) =>
+    run(2, [...events, topUp(at(3, 1), "builder", amount), topUp(at(3, 1), "builder", extra)], { people, held }).pools.builder.topUpNeeded;
+  for (const extra of [0n, 1n, 2n, 3n, 1_000n]) {
+    assert.equal(refused(needed, extra), 0n);
+    const all = [...events, topUp(at(3, 1), "builder", needed), topUp(at(3, 1), "builder", extra)];
+    assert.equal(topUpFor(2, all, people, held).overpaid, undefined, `${extra} from an outsider asks for another run`);
+  }
+});
+
+test("a line that falls between two open periods: it stays if it works, and else one top-up is enough", () => {
+  // ANA works in period 2 only and BEN from period 3 on, 1,440 each. Clients paid nothing. BEN claimed too much before.
+  const people = [
+    { account: ANA, startDate: date(2, 1), departure: { date: date(2, 14), type: "voluntary" } },
+    { account: BEN, startDate: date(3, 1) },
+  ];
+  const events = (claim: number, added: number) => [
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", BEN, USDC(claim)),
+    topUp(at(2, 3), "builder", USDC(added)),
+  ];
+  // Period 2 holds all 1,000, so period 3 can pay it to BEN. He has then earned more than the 500 he claimed.
+  const works = [{ fromPeriod: 2, usdc: "1000" }, { fromPeriod: 3, usdc: "0" }];
+  assert.equal(topUpFor(3, events(500, 1_000), people, works).overpaid, undefined);
+  // Nobody is overpaid, and period 3 frees 100 for BEN. One lower amount from period 2 on would pay more in all, but to
+  // ANA and not to him. So the open periods stay as they are, and only later ones hold less.
+  const idle = topUpFor(3, events(1, 1_000), people, [{ fromPeriod: 2, usdc: "1000" }, { fromPeriod: 3, usdc: "900" }]).overpaid;
+  assert.deepEqual(money(idle), { amount: 0n, hold: { fromPeriod: 4, amount: 0n } });
+  // He claimed 1,000, and period 3 frees only 400 of 600 for him. With one amount for both periods, 600 pays nobody and
+  // 400 is missing. Asking for that with 600 held would pay it to ANA, and the Safe would be asked again.
+  const wrong = [{ fromPeriod: 2, usdc: "600" }, { fromPeriod: 3, usdc: "200" }];
+  const step = topUpFor(3, events(1_000, 600), people, wrong).overpaid;
+  assert.deepEqual(money(step), { amount: USDC(400), hold: { fromPeriod: 2, amount: USDC(1_000) } });
+  const after = [...events(1_000, 600), topUp(at(4, 1), "builder", USDC(400))];
+  assert.equal(topUpFor(3, after, people, [{ fromPeriod: 2, usdc: "1000" }]).overpaid, undefined);
 });
 
 test("a line that holds too much never stops the script, and is lowered in the period being paid", () => {
   // Nobody is overpaid and the pool is empty, but the file still holds 2,500. ANA is owed 1,440.
   const people = [{ account: ANA }];
   const lower = { fromPeriod: 1, amount: 0n };
-  assert.deepEqual(topUpFor(1, [], people, [{ fromPeriod: 1, usdc: "2500" }]), {
+  assert.deepEqual(steps(topUpFor(1, [], people, [{ fromPeriod: 1, usdc: "2500" }])), {
     overpaid: { amount: 0n, hold: lower },
     regularPay: { amount: USDC(1_440), hold: lower, parts: [{ period: 1, amount: USDC(1_440) }] },
   });
@@ -412,14 +489,19 @@ test("a line that holds too much never stops the script, and is lowered in the p
   const { overpaid, regularPay } = topUpFor(1, events, people, [{ fromPeriod: 1, usdc: "2500" }]);
   assert.deepEqual(regularPay, { amount: 0n, hold: lower, parts: [] });
   const text = warnings({ ...reportInput(1, builderPay, people), topUp: { overpaid, regularPay } }).join("\n");
-  assert.match(text, /holds another amount.*`\{ "fromPeriod": 1, "usdc": "0\.000000" \}`/);
+  assert.match(text, /holds more for overpaid accounts than the 0\.000000 USDC.*1,440\.000000 USDC more regular pay now.*`\{ "fromPeriod": 1, "usdc": "0\.000000" \}`/);
   assert.match(text, /the pool has enough top-ups: end/);
+  assert.match(text, /If you post without that, these people don't get it later/);
+  // That is advice. It doesn't stop the payout, because anyone could then hold it up with a small top-up.
+  const report = writeReport({ ...reportInput(1, builderPay, people), topUp: { overpaid, regularPay }, posted: { network: undefined, builder: undefined } });
+  assert.match(report, /setMerkleRoot/);
 });
 
 test("freeing held money also pays the overpaid account: the report gives the final amount at once", () => {
   // ANA claimed 1,000 that she never earned in period 1, and the Safe's 1,000 is all held. In period 2 she and BEN are
   // each owed 1,440 and clients paid 400: 200 each, so 800 is still to be recovered. Freeing the other 200 pays her 100
-  // more, so 700 is left, and so on. It settles at 600: 400 is free, she has earned 400 and BEN 400.
+  // more, so 700 is left, and so on. It settles at 600: 400 is free, she has earned 400 and BEN 400. The amount is
+  // rounded up to a cent: 600.01 is held, 399.99 is free, and each has earned 200 + 199.995.
   const people = [{ account: ANA, startDate: date(2, 1) }, { account: BEN, startDate: date(2, 1) }];
   const events = [
     topUp(at(1, 1), "builder", USDC(1_000)),
@@ -428,14 +510,16 @@ test("freeing held money also pays the overpaid account: the report gives the fi
     payment(at(2, 3), 0n, USDC(400)),
   ];
   const { overpaid } = topUpFor(2, events, people, [{ fromPeriod: 1, usdc: "1000" }]);
-  assert.deepEqual(overpaid, { amount: 0n, hold: { fromPeriod: 2, amount: USDC(600) } });
-  const held = [{ fromPeriod: 1, usdc: "1000" }, { fromPeriod: 2, usdc: "600" }];
+  const morePay = overpaid?.morePay ?? 0n; // Before rounding up, so at most a cent more than 399.99.
+  assert.ok(morePay >= 399_990_000n && morePay <= USDC(400), String(morePay));
+  assert.deepEqual(overpaid, { amount: 0n, hold: { fromPeriod: 2, amount: 600_010_000n }, tooLow: false, morePay });
+  const held = [{ fromPeriod: 1, usdc: "1000" }, { fromPeriod: 2, usdc: "600.01" }];
   assert.equal(topUpFor(2, events, people, held).overpaid, undefined);
-  assert.deepEqual(builder(run(2, events, { people, held }), 2), { [ANA]: [USDC(400), 0n], [BEN]: [USDC(400), 0n] });
+  assert.deepEqual(builder(run(2, events, { people, held }), 2), { [ANA]: [399_995_000n, 0n], [BEN]: [399_995_000n, 0n] });
   // With 1,000 more in the pool, freeing all of it pays each 1,200: more than ANA has to make up for.
   const more = [topUp(at(1, 1), "builder", USDC(1_000)), ...events];
   const nothing = { amount: 0n, hold: { fromPeriod: 2, amount: 0n } };
-  assert.deepEqual(topUpFor(2, more, people, [{ fromPeriod: 1, usdc: "2000" }]).overpaid, nothing);
+  assert.deepEqual(money(topUpFor(2, more, people, [{ fromPeriod: 1, usdc: "2000" }]).overpaid), nothing);
 });
 
 test("no root is given while the Safe must top up first", () => {
@@ -454,6 +538,13 @@ test("a period end typed one second early, or a day late, still closes the perio
     [at(2, 1), calendar.endTime(1) - 1, 1],
     [at(2, 3), calendar.endTime(1) + 86_400, 1],
     [at(3, 1), calendar.endTime(2) - 1, 2],
+    // Posted two periods late: period 2 still has no root.
+    [at(3, 1), calendar.endTime(1), 1],
+    [at(3, 1), calendar.endTime(1) - 1, 1],
+    [at(3, 1), calendar.endTime(1) + 1, 1],
+    [at(3, 1), calendar.endTime(1) + 6 * 86_400, 1],
+    // The start of period 1 instead of its end.
+    [at(2, 1), calendar.startTime(1), 1],
   ] as const) {
     assert.equal(closedThrough([root(time, periodEnd)], calendar), covers);
   }
@@ -477,6 +568,13 @@ test("only one pool's root was posted: the next run isn't refused, because that 
   const again = run(2, [...second, posted(at(3, 1), "network", 2), topUp(at(3, 1), "builder", USDC(440))], { people });
   const now = { network: onChain(two, "network"), builder: onChain(one, "builder") };
   assert.equal(whyPause(now, changesSince({ result: asJson(one), ...files }, again, files), again), undefined);
+  // That says nothing about the other pool: there someone can still be lowered, or have an unknown root.
+  const lower = run(2, second, { people: [{ account: ANA, level: "1.000" }, { account: BEN }] });
+  assert.equal(lower.pools.network.tree?.root, two.pools.network.tree?.root);
+  const lowered = changesSince({ result: asJson(one), ...files }, lower, { ...files, payroll: payrollText([...people, { account: BEN }]) });
+  assert.match(whyPause(now, lowered, lower) ?? "", /This payout lowers what \S+ can claim from the Builder Pool/);
+  const unknown = { ...now, builder: { ...now.builder, root: node(5) } };
+  assert.match(whyPause(unknown, changesSince({ result: asJson(one), ...files }, again, files), again) ?? "", /Builder Pool: the root on-chain/);
   // If the Network Pool's amounts do change, nobody can tell.
   const other = run(2, [...second, payment(at(2, 3), USDC(7))], { people });
   assert.match(whyPause(now, changesSince({ result: asJson(one), ...files }, other, files), other) ?? "", /Network Pool: the root on-chain/);
@@ -484,7 +582,7 @@ test("only one pool's root was posted: the next run isn't refused, because that 
 
 test("past days that are gone from the dormancy list stop the admin", () => {
   // The list holds only this period's days. BEN's node was dormant on two days of period 1, which would now be paid.
-  const old = [3, 4].map((day) => ({ nodeId: node(2), date: date(1, day) }));
+  const old = [4, 3].map((day) => ({ nodeId: node(2), date: date(1, day) }));
   const files = { config: "{}", payroll: payrollText([]), dormancy: dormancyText([{ nodeId: node(2), date: date(2, 1) }]) };
   const payout = run(2, [payment(at(1, 2), USDC(700)), ...active]);
   const changes = changesSince({ result: asJson(payout), ...files, dormancy: dormancyText(old) }, payout, files);
@@ -503,6 +601,11 @@ test("an event that the previous payout read can't be missing now", () => {
   assert.doesNotThrow(() => checkNoneLost(previous, chain(20, log(5), log(5, 1), log(8), log(15))));
   assert.throws(() => checkNoneLost(previous, chain(20, log(5), log(8), log(15))), /^Error: 1 events .* first from block 5\..*another provider/);
   assert.throws(() => checkNoneLost(previous, chain(20, log(5), log(5, 1), { ...log(8), data: "0xac" as "0xab" })), /block 8/);
+  assert.throws(() => checkNoneLost(previous, chain(20, log(5), log(5, 1), { ...log(8), topics: [node(2)] })), /block 8/);
+  assert.throws(() => checkNoneLost(previous, chain(20, log(5), log(5, 1), { ...log(8), address: BEN })), /block 8/);
+  // Another provider may write the same event with other capitals.
+  const capitals = { ...log(8), data: "0xAB" as "0xab" };
+  assert.doesNotThrow(() => checkNoneLost(previous, chain(20, log(5), log(5, 1), capitals)));
   // This RPC is behind the last one, so it can't know the newest event yet.
   assert.doesNotThrow(() => checkNoneLost(previous, chain(7, log(5), log(5, 1))));
 });
@@ -625,6 +728,11 @@ test("money arrives between the run and the posting: the report says the posting
   const nothing = { ...files, result: asJson(run(1, [paid])) };
   const first = { ...reportInput(1, [paid], people), payout: before, changes: changesSince(nothing, before, files) };
   assert.doesNotMatch(writeReport({ ...first, posted: { network: undefined, builder: undefined } }), /posted right\*\*/);
+  // Nobody can claim during a pause.
+  const inPause = writeReport({ ...reportInput(1, [paid], people), payout, paused: true, changes: changesSince({ result: asJson(before), ...files }, payout, files), posted: { network: undefined, builder: right } });
+  assert.match(inPause, /so its claim files can be sent once PaymentPool is unpaused\./);
+  // Nor if someone's amount goes down: the old root would keep paying it.
+  assert.doesNotMatch(report(right, run(1, [payment(at(1, 2), 0n, USDC(900))], { people })), /posted right\*\*/);
   // Nor for a correction: those claim files hold the wrong amounts.
   const fixed = [{ account: ANA, level: "2.000" }];
   const corrected = { ...files, payroll: payrollText(fixed) };

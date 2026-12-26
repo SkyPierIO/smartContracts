@@ -194,14 +194,22 @@ function builderMoney({ overpaid: cover, regularPay }: BuilderTopUp, payout: Pay
         `First check that the overpaid accounts below are right. Then ${addMoney("builder", cover.amount)}` +
         (cover.hold === undefined
           ? `. ${again}`
-          : `, and ${line(cover)}. Without that line, the money goes to regular pay first. If the Safe has added this money ` +
-            `already, only the line is missing: add it and run the script again before paying more. ${again}`),
+          : `, and ${line(cover)}. Without that line, the money goes to regular pay first. If the Safe has already added ` +
+            "money for this and only the line was forgotten, don't pay again: add the line that the earlier report gave, " +
+            `and run the script again. ${again}`),
+    );
+  } else if (cover?.tooLow) {
+    found.push(
+      `Builder Pool: the payroll file must hold ${usdc(cover.hold?.amount ?? 0n)} USDC for overpaid accounts, but it holds ` +
+        "less. The next payout would spend that money on regular pay, and the Safe would have to add it again. First " +
+        `${line(cover)}, and run the script again.`,
     );
   } else if (cover !== undefined) {
     found.push(
-      `Builder Pool: ${usdc(cover.hold?.amount ?? 0n)} USDC is still to be recovered from overpaid accounts, but the payroll ` +
-        "file holds another amount. If it holds less, regular pay spends the money and the Safe has to add it again. If it " +
-        `holds more, regular pay goes without. To correct that, ${line(cover)}. Then run the script again.`,
+      `Builder Pool: the payroll file holds more for overpaid accounts than the ${usdc(cover.hold?.amount ?? 0n)} USDC they ` +
+        `need. To free the rest for ${cover.morePay > 0n ? `${usdc(cover.morePay)} USDC more regular pay now` : "a later shortfall"}, ` +
+        `${line(cover)}, and run the script again.` +
+        (cover.morePay > 0n ? " **If you post without that, these people don't get it later.**" : ""),
     );
   }
   if (regularPay !== undefined) {
@@ -231,10 +239,20 @@ function addMoney(name: PoolName, amount: bigint): string {
   );
 }
 
-function toPostAndAfter({ period, payout, posted, paused, changes, claimFiles }: ReportInput): string[] {
-  if (POOL_NAMES.some((name) => payout.pools[name].topUpNeeded > 0n)) {
-    // Posting the other pool's root alone would leave no previous folder that matches both.
-    return ["**Nothing from this run.** The Safe must top up first, see above. Then run the script again: the roots can change."];
+/** What must be put right before any root of this run may be posted, or undefined. */
+export function notYet({ payout, topUp }: Pick<ReportInput, "payout" | "topUp">): string | undefined {
+  // This goes for both pools: posting one root alone would leave no previous folder that matches both.
+  if (POOL_NAMES.some((name) => payout.pools[name].topUpNeeded > 0n)) return "The Safe must top up first";
+  // A line that is too high doesn't stop the payout: a tiny top-up from anyone makes it a little too high.
+  if (topUp.overpaid?.amount === 0n && topUp.overpaid.tooLow) return "`heldForOverpaid` in the payroll file must be raised first";
+  return undefined;
+}
+
+function toPostAndAfter(input: ReportInput): string[] {
+  const { period, payout, posted, paused, changes, claimFiles } = input;
+  const reason = notYet(input);
+  if (reason !== undefined) {
+    return [`**Nothing from this run.** ${reason}, see above. Then run the script again: the roots can change.`];
   }
   const done = POOL_NAMES.filter((name) => isPosted(payout.pools[name].tree, posted[name]));
   const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
@@ -263,14 +281,17 @@ function toPostAndAfter({ period, payout, posted, paused, changes, claimFiles }:
   return [
     ...(onlyMoneyArrived
       ? [
-          "**The previous folder was posted right**, so its claim files can be sent. Since then, amounts have changed: " +
-            'see "Changes since the previous payout". The roots below are new. You can post them now, or leave it: the next ' +
-            "payout adds the difference.",
+          `**The previous folder was posted right**, so its claim files can be sent${paused ? " once PaymentPool is unpaused" : ""}. ` +
+            'Since then, amounts have changed: see "Changes since the previous payout". The roots below are new. You can ' +
+            "post them now, or leave it: the next payout adds the difference.",
         ]
       : []),
     ...pools,
     ...(paused
-      ? ["**Then `unpause`**, last in the same Safe transaction, if PaymentPool was paused only for this payout. Nobody can claim before that."]
+      ? [
+          "**Then `unpause`**, last in the same Safe transaction, if PaymentPool was paused only for this payout. Nobody can " +
+            "claim before that, also if you leave the roots as they are.",
+        ]
       : []),
     "## After posting",
     list([

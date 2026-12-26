@@ -211,10 +211,11 @@ def period_of(time, first_day):
 def incomes(pool_logs, first_day, periods):
     """([network income], [builder income], [builder top-ups]) per period."""
     network, builder, top_ups = ([0] * (periods + 1) for _ in range(3))
-    # A root covers every period that began before its period end and was over when it was posted.
+    # A root covers the periods up to the end nearest to the one that was typed, if they were over when it was posted.
     start = lambda period: (first_day + (period - 1) * 14) * DAY
+    nearest_end = lambda typed: min(range(1, periods + 2), key=lambda p: (abs(start(p + 1) - typed), -p))
     builder_roots = [
-        (i, sum(start(p) < words[2] and start(p + 1) <= time for p in range(1, periods + 2)))
+        (i, min(nearest_end(words[2]), sum(start(p + 1) <= time for p in range(1, periods + 2))))
         for i, (name, time, topics, words) in enumerate(pool_logs)
         if name == "MerkleRootSet" and int(topics[0], 16) == POOLS["builder"]
     ]

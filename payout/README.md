@@ -32,7 +32,7 @@ python3 check/recalculate.py ../../private/period-3
 Then:
 
 1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
-   If the report says "Nothing from this run", the Safe must top up first.
+   If the report says "Nothing from this run", the Safe must top up or the payroll file must hold more first.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
    - Use another folder name, such as `period-3-second`, and don't commit it. Otherwise git refuses to pull the first admin's `period-3` later.
@@ -98,7 +98,7 @@ Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds
 - `departure.type`: `voluntary`, `layoff` or `for cause`.
 - `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
 - **Never delete someone who has left.** Enter a departure date. Deleting them takes away their past pay and gives it to others.
-- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line, also when it must be lowered. If you forget it after a top-up, add it and run again before you pay anything more.
+- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line, also when it must be lowered. If you forget it after a top-up, don't pay again: add the line that the earlier report gave, and run again.
 - `level`: text with three decimals, `"1.000"` to `"6.999"`. `workClass`: `Full Time`, `Full Time Flex` or `Part Time`.
 
 **Dormancy list**: one entry per dormant day of a node, with the node id and the UTC date. The day must be over. **Keep the entries of all past periods**, because the script recalculates from period 1 every time: a list with only this period's days would pay all earlier dormant days. The report warns if entries are gone.
@@ -128,7 +128,7 @@ All money is in whole base units (0.000001 USDC). There are four roundings, all 
 Where the spec leaves a detail open, the script does this:
 
 - **Several periods without a root:** a Builder Pool top-up goes to the oldest one first. This also happens when nobody could be paid in period 1. The report gives the amount that pays them all, and says which period each part is for. A top-up before period 1 counts for period 1.
-- **A period end that was typed wrong:** the contract accepts any time that isn't earlier than the last one or in the future. A root with an odd one closes the period that time falls in, or the last one that was over when it was posted.
+- **A period end that was typed wrong:** the contract accepts any time that isn't earlier than the last one or in the future. A wrong one counts as the nearest period end that was over when the root was posted.
 - **The base rate** in force applies to laid-off people too.
 - **Someone who comes back** after leaving needs a new entry with a new wallet, because a wallet belongs to one entry. If they were laid off, the old entry keeps paying until its 78 weeks end.
 
@@ -150,6 +150,6 @@ Where the spec leaves a detail open, the script does this:
 
 ```bash
 npm run typecheck
-npm test              # hand-worked examples, input files, random histories compared with the Python check, and 120 simulated operations
+npm test              # hand-worked examples, input files, random histories compared with the Python check, 60 simulated operations, and top-ups checked by trying every amount
 (cd .. && forge build) && npm run test:chain   # two periods and a correction against the real contracts on a local chain, a correction that needs a pause, and an RPC that loses events
 ```

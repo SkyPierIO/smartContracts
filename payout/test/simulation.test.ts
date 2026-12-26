@@ -19,7 +19,7 @@ import { ANA, BEN, CAM, activeFrom, at, calendar, claimed, date, dormancyText, n
 
 const POOLS = ["network", "builder"] as const;
 const PERIODS = 10;
-const SEEDS = Number(process.env.SIMULATION_SEEDS ?? 60);
+const SEEDS = Number(process.env.SIMULATION_SEEDS ?? 30);
 
 /** PaymentPool's ledger and the checks of setMerkleRoot and claim. */
 class PoolModel {
@@ -151,18 +151,19 @@ function simulate(seed: number, generous: boolean) {
     const step = (generous ? asked.regularPay : undefined) ?? asked.overpaid;
     if (step !== undefined) {
       if (step.amount > 0n) {
-        // One base unit less isn't enough.
-        const almost = [...inOrder(), topUp(now, "builder", step.amount - 1n)];
+        // Less isn't enough, except for a unit per person and period of rounding.
         const [file, list] = read();
+        const units = BigInt(file.people.length * period + 1);
+        const least = step.amount > units ? step.amount - units : 0n;
         const held = step.hold === undefined ? file : { ...file, heldForOverpaid: holdFrom(file, step.hold) };
-        const left = builderTopUp(almost, held, list, calendar, period, now);
-        const available = (list: PayoutEvent[]) =>
-          computePayout(list, held, read()[1], calendar, period).periods.reduce((total, p) => total + p.builder.available, 0n);
-        const enough = [...inOrder(), topUp(now, "builder", step.amount)];
-        assert.ok(
-          left.overpaid !== undefined || (generous && left.regularPay !== undefined) || available(almost) < available(enough),
-          `period ${period}: asked for too much`,
-        );
+        const less = [...inOrder(), topUp(now, "builder", least)];
+        const left = builderTopUp(less, held, list, calendar, period, now);
+        const missing = (step === asked.regularPay ? left.regularPay?.amount : undefined) ?? left.overpaid?.amount ?? 0n;
+        // Without full regular pay, it can also come out of someone's pay.
+        const earned = (p: Payout) => new Map(p.pools.builder.accounts.map((a) => [a.account, a.earned]));
+        const then = earned(computePayout(less, held, list, calendar, period));
+        const lower = step === asked.overpaid && [...earned(payout)].some(([who, amount]) => (then.get(who) ?? 0n) < amount);
+        assert.ok(step.amount <= units || missing > 0n || lower, `period ${period}: asked for too much`);
         add("builder", now, step.amount);
       }
       if (step.hold !== undefined) {

@@ -23,7 +23,7 @@ import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
 import { builderTopUp, computePayout } from "./payout.ts";
 import { changesSince, checkNoneLost } from "./previous.ts";
-import { usdc, writeReport } from "./report.ts";
+import { notYet, usdc, writeReport } from "./report.ts";
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -75,6 +75,7 @@ async function main(): Promise<void> {
   const paused = await isPaused(client, config, chain.block.number);
   const pauseFirst = paused ? undefined : whyPause(posted, changes, payout);
   const claims = claimFiles(payout, config, period);
+  const topUp = builderTopUp(events, payroll, dormancy, calendar, period, chain.block.time);
   const report = writeReport({
     period,
     calendar,
@@ -86,7 +87,7 @@ async function main(): Promise<void> {
     posted,
     paused,
     pauseFirst,
-    topUp: builderTopUp(events, payroll, dormancy, calendar, period, chain.block.time),
+    topUp,
     staffAccounts: payroll.people.flatMap((p) => p.accounts.map((a) => a.account)),
     changes,
   });
@@ -97,13 +98,14 @@ async function main(): Promise<void> {
   }
   writeFolder(out, { ...inputs, chain, period, payout, claims, report });
 
-  for (const [name, pool] of Object.entries(payout.pools)) {
+  const reason = notYet({ payout, topUp });
+  if (reason !== undefined) console.log(`Don't post anything from this run. ${reason}, see report.md`);
+  for (const [name, pool] of reason === undefined ? Object.entries(payout.pools) : []) {
     console.log(
       pool.tree === undefined
         ? `${name}: no root, nobody has earned anything yet`
         : `${name}: root ${pool.tree.root}, total ${usdc(pool.total)} USDC`,
     );
-    if (pool.topUpNeeded > 0n) console.log(`${name}: don't post anything yet. The Safe must top up first, see report.md`);
   }
   console.log(`Wrote ${out}. Read report.md, then run: python3 check/recalculate.py ${out}`);
 }

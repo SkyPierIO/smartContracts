@@ -15,7 +15,7 @@ import type { Address, Hex } from "viem";
 
 import type { PayoutEvent, RawLog } from "../src/events.ts";
 import { OPERATOR_ROLE, decodeLogs } from "../src/events.ts";
-import { heldIn, parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
+import { parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
 import { claimFiles } from "../src/claims.ts";
 import { writeFolder } from "../src/folder.ts";
 import { builderTopUp, closedThrough, computePayout, holdFrom } from "../src/payout.ts";
@@ -43,7 +43,8 @@ function history(seed: number, periods: number) {
   const postRoot = (pool: number, time: number, period: number) => {
     // Now and then the Safe types a period end that isn't one.
     const right = calendar.endTime(period);
-    const typed = time % 7 === 0 ? right - 1 : time % 7 === 1 ? Math.min(right + 3 * 86_400, time) : right;
+    const off = [-1, 1, -6 * 86_400, 6 * 86_400, 9 * 86_400][time % 20] ?? 0;
+    const typed = Math.min(right + off, time);
     const data = [uint(1), uint(1), uint(typed)].map((x) => x.slice(2)).join("");
     emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);
   };
@@ -206,7 +207,7 @@ test("the Python check agrees on histories of 60 periods, past the end of a layo
 });
 
 test("either top-up the report asks for is exactly enough, on 300 histories", () => {
-  const seen = { overpaid: 0, regularPay: 0, earlierPeriods: 0, samePay: 0, both: 0, postedPeriod: 0 };
+  const seen = { overpaid: 0, regularPay: 0, earlierPeriods: 0, nobodyLess: 0, both: 0, postedPeriod: 0 };
   for (let seed = 1; seed <= 300; ++seed) {
     const period = 1 + (seed % 4);
     const { logs, payroll, dormancy } = history(seed, period);
@@ -223,6 +224,7 @@ test("either top-up the report asks for is exactly enough, on 300 histories", ()
       return { pools, periods, left: builderTopUp(all, updated, list, calendar, period, time), updated };
     };
     const before = after({ amount: 0n, hold: undefined });
+    const earned = ({ pools }: typeof before) => new Map(pools.builder.accounts.map((a) => [a.account, a.earned]));
     const { overpaid, regularPay } = before.left;
 
     if (overpaid !== undefined) {
@@ -231,19 +233,16 @@ test("either top-up the report asks for is exactly enough, on 300 histories", ()
       const now = after(overpaid);
       assert.equal(now.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
       assert.equal(now.left.overpaid, undefined, `seed ${seed}: asked twice`);
-      if (overpaid.amount > 0n) {
-        // One base unit less leaves a gap, or takes it from regular pay.
-        const less = after(overpaid, 1n);
-        const available = (r: typeof less) => r.periods.reduce((total, p) => total + p.builder.available, 0n);
-        assert.ok(less.left.overpaid !== undefined || available(less) < available(now), `seed ${seed}: asked for too much`);
+      if (overpaid.amount > BigInt(file.people.length * period + 1)) {
+        // Less is asked for again, or comes out of someone's pay, except for a unit per person and period of rounding.
+        const units = BigInt(file.people.length * period + 1);
+        const less = after(overpaid, units);
+        const lower = [...earned(before)].some(([who, amount]) => (earned(less).get(who) ?? 0n) < amount);
+        assert.ok(less.left.overpaid !== undefined || lower, `seed ${seed}: asked for too much`);
       }
-      // Nobody's pay changes, unless the file held more than needed.
-      const open = Array.from({ length: period }, (_, i) => i + 1).filter((p) => p >= first);
-      const recover = before.pools.builder.accounts.reduce((total, a) => total + a.toRecover, 0n);
-      if (open.every((p) => heldIn(file, p) <= recover)) {
-        ++seen.samePay;
-        assert.deepEqual(now.periods.map((p) => p.builder.people), before.periods.map((p) => p.builder.people), `seed ${seed}`);
-      }
+      // Nobody's pay goes down. `top-up.test.ts` covers a file that holds less in a later period than in an earlier one.
+      ++seen.nobodyLess;
+      for (const [who, amount] of earned(before)) assert.ok((earned(now).get(who) ?? 0n) >= amount, `seed ${seed}: ${who} gets less`);
     }
     if (regularPay !== undefined) {
       ++seen.regularPay;
@@ -255,7 +254,7 @@ test("either top-up the report asks for is exactly enough, on 300 histories", ()
       assert.ok(now.periods.every((p) => p.period < first || p.builder.shortfall === 0n), `seed ${seed}`);
       if (regularPay.amount > 0n) {
         const { left } = after(regularPay, 1n);
-        assert.ok(left.regularPay !== undefined || left.overpaid !== undefined, `seed ${seed}: asked for too much`);
+        assert.equal(left.regularPay?.amount ?? left.overpaid?.amount, 1n, `seed ${seed}: asked for too much`);
       }
     }
   }

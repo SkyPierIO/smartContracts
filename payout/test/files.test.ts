@@ -97,6 +97,8 @@ test("a typing mistake says which file it is in", () => {
 test("a field that appears twice is refused, because JSON would silently keep the last one", () => {
   const twice = payrollText([{ account: ANA }]).replace('"startDate":', '"startDate":"2020-01-01","startDate" :');
   assert.throws(payroll(twice), /^Error: payroll: a field appears twice/);
+  assert.throws(() => parseDormancy('{ "format": "skypier-dormancy-1", "days": [{}], "days": [] }'), /^Error: dormancy: a field appears twice/);
+  assert.throws(() => parseConfig(JSON.stringify(goodConfig).replace("{", '{ "chainId": 1,')), /^Error: config: a field appears twice/);
   // Text that only looks like a field is fine.
   assert.throws(payroll(JSON.stringify({ format: 'a": b', baseRates: [], people: [] })), /format must be skypier-payroll-1/);
 });
