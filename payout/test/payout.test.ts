@@ -1,0 +1,505 @@
+/** Lifetime totals, corrections, trees, and what the report says about them (spec §4). */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import type { Address, Hex } from "viem";
+import { decodeFunctionData, encodeAbiParameters, keccak256, parseAbi, parseAbiParameters, zeroAddress } from "viem";
+
+import type { PostedRoot } from "../src/chain.ts";
+import { claimFiles } from "../src/claims.ts";
+import type { PayoutEvent } from "../src/events.ts";
+import { parseDormancy, parsePayroll } from "../src/files.ts";
+import { whyPause } from "../src/pause.ts";
+import { builderTopUp } from "../src/payout.ts";
+import type { Changes } from "../src/previous.ts";
+import { changesSince } from "../src/previous.ts";
+import type { ReportInput } from "../src/report.ts";
+import { usdc, warnings, writeReport } from "../src/report.ts";
+import type { PoolTree } from "../src/tree.ts";
+import { buildTree } from "../src/tree.ts";
+import type { TestPerson } from "./helpers.ts";
+import {
+  ANA,
+  BEN,
+  USDC,
+  activeFrom,
+  at,
+  calendar,
+  claimed,
+  date,
+  dormancyText,
+  node,
+  payment,
+  payrollText,
+  posted,
+  run,
+  topUp,
+} from "./helpers.ts";
+
+const active = activeFrom(at(0, 10), ANA, node(1));
+
+test("the tree matches the contract's known-answer test (test_MerkleLeafFormat, test_MerkleLeafBindsPool)", () => {
+  const a = "0x00000000000000000000000000000000000A11cE";
+  const b = "0x0000000000000000000000000000000000000B0b";
+  const two = [
+    { account: a, cumulative: 1_000_000n },
+    { account: b, cumulative: 2_500_000n },
+  ] as const;
+  const leafA = "0xcfa477783ebf125a9c2ccbd5e952400c1dd390d04e1e880c048785e900719c97";
+  const leafB = "0x9fd7d2e80c058ed700bae96ad7aff8137afc7b7b2ad868771b1281e3355f0b65";
+
+  const tree = buildTree("network", [...two], 3_500_000n, 0);
+  assert.equal(tree.root, "0x35152e7fd0bc3b32cb610677d212333ef886da827e57a2f631413dae139a012c");
+  // In a tree of two, each proof is the other leaf.
+  assert.deepEqual(tree.claims.map((c) => c.proof), [[leafB], [leafA]]);
+  assert.equal(buildTree("network", [...two].reverse(), 3_500_000n, 0).root, tree.root);
+  // In a tree of one, the root is the leaf. The Builder leaf differs because it holds the pool number.
+  assert.equal(
+    buildTree("builder", [two[0]], 1_000_000n, 0).root,
+    "0xfbb621558980b7a649b6bcb7242de13e4f8375af55a5701ffe3ef9eb5a56c38d",
+  );
+});
+
+test("each person's claim file holds only their own amounts, from every pool that owes them something", () => {
+  // Network Pool: ANA and BEN earn 50 each. Builder Pool: ANA is owed 1,440 and there are 100, so she gets 100.
+  // BEN has claimed all of his. ANA has claimed 20 of her Network Pool share.
+  const p = run(
+    1,
+    [
+      ...activeFrom(at(0, 9), ANA, node(1)),
+      ...activeFrom(at(0, 9), BEN, node(2)),
+      payment(at(1, 2), USDC(100), USDC(100)),
+      claimed(at(2, 1), "network", ANA, USDC(20)),
+      claimed(at(2, 1), "network", BEN, USDC(50)),
+    ],
+    { people: [{ account: ANA }] },
+  );
+  const config = { chainId: 84532, paymentPool: node(9).slice(0, 42) as Address } as ReportInput["config"];
+  const files = claimFiles(p, config, 1);
+  assert.deepEqual(files.map((f) => [f.account, f.amount]), [[ANA, "130.000000 USDC"]]); // 50 - 20 + 100
+  const [file] = files;
+  assert.deepEqual(file?.claims.map((c) => [c.pool, c.cumulativeAmount]), [[0, USDC(50)], [1, USDC(100)]]);
+  assert.deepEqual(file?.claims[0]?.proof, p.pools.network.tree?.claims.find((c) => c.account === ANA)?.proof);
+
+  // The transaction makes exactly these claims.
+  const abi = parseAbi([
+    "struct ClaimRequest { uint8 pool; uint256 cumulativeAmount; bytes32[] proof; }",
+    "function claimMany(ClaimRequest[] requests) returns (uint256 total)",
+  ]);
+  assert.equal(file?.transaction.to, config.paymentPool);
+  assert.deepEqual(decodeFunctionData({ abi, data: file?.transaction.data as Hex }).args, [file?.claims]);
+});
+
+test("the report says what to do after posting: check, then send each person only their own file", () => {
+  const events = [payment(at(1, 2), 0n, USDC(2_000))];
+  const input = reportInput(1, events, [{ account: ANA }]);
+  const text = writeReport({ ...input, posted: { network: undefined, builder: undefined } });
+  const after = text.split("## After posting")[1]?.split("## ")[0] ?? "";
+  assert.match(after, /run the script again.*\n- Then send each person their own file from `claims\/` in this folder, privately \(3 in all\)/);
+
+  // Once the root is on-chain with the right values, the report says that instead of giving them again.
+  const done = writeReport(input);
+  assert.match(done, /\*\*Builder Pool: post nothing\.\*\* The root on-chain is this one/);
+  assert.match(done, /Everything was posted right\. Now send each person their own file/);
+  assert.doesNotMatch(done, /setMerkleRoot|## After posting/);
+  // With only one of two roots on-chain, the other is still to be posted.
+  const both = run(1, [...events, ...active, payment(at(1, 2), USDC(10))], { people: [{ account: ANA }] });
+  const { root, totalCumulative } = both.pools.builder.tree as PoolTree;
+  const builderOnly = { network: undefined, builder: { root, total: totalCumulative, periodEnd: calendar.endTime(1) } };
+  const half = writeReport({ ...input, payout: both, posted: builderOnly });
+  assert.match(half, /\*\*Network Pool\*\*: `setMerkleRoot`/);
+  assert.match(half, /Builder Pool: post nothing/);
+  assert.match(half, /## After posting/);
+  assert.doesNotMatch(half, /Everything was posted right/);
+  // One wrong value, and it gives them again.
+  const right = input.posted.builder as PostedRoot;
+  for (const wrong of [{ root: node(5) }, { total: right.total + 1n }, { periodEnd: calendar.endTime(0) }]) {
+    assert.match(writeReport({ ...input, posted: { ...input.posted, builder: { ...right, ...wrong } } }), /setMerkleRoot/);
+  }
+});
+
+test("a period adds to the lifetime total", () => {
+  const p = run(2, [payment(at(1, 2), USDC(10)), payment(at(2, 2), USDC(4)), ...active]);
+  assert.equal(p.pools.network.tree?.claims[0]?.cumulativeAmount, USDC(14));
+  assert.equal(p.pools.network.tree?.periodEnd, calendar.endTime(2));
+});
+
+test("nobody has ever earned anything: no tree", () => {
+  const p = run(1, [payment(at(1, 2), USDC(10), USDC(5))]);
+  assert.equal(p.pools.network.tree, undefined);
+  assert.equal(p.pools.builder.tree, undefined);
+});
+
+test("a correction leaves nobody with anything: an empty root replaces the one on-chain", () => {
+  const events = [payment(at(1, 2), USDC(10)), posted(at(2, 1), "network", 1, USDC(10))];
+  const p = run(1, events);
+  // Without it, the root on-chain would keep paying what nobody has earned. Nobody can claim as the zero address.
+  assert.deepEqual(p.pools.network.accounts, []);
+  assert.equal(p.pools.network.tree?.totalCumulative, 0n);
+  assert.deepEqual(p.pools.network.tree?.claims, [{ account: zeroAddress, cumulativeAmount: 0n, proof: [] }]);
+  const leaf = encodeAbiParameters(parseAbiParameters("uint8, address, uint256"), [0, zeroAddress, 0n]);
+  assert.equal(p.pools.network.tree?.root, keccak256(keccak256(leaf)));
+  assert.equal(p.pools.builder.tree, undefined); // No root there, so nothing to replace.
+  const config = { chainId: 84532, paymentPool: ANA } as ReportInput["config"];
+  assert.deepEqual(claimFiles(p, config, 1), []);
+});
+
+test("claimed 1,200 but earned 1,000: the tree keeps 1,200, and earning 1,000 more gives 800 to claim", () => {
+  const events = [
+    payment(at(1, 2), USDC(1_000)),
+    topUp(at(1, 3), "network", USDC(500)),
+    ...active,
+    claimed(at(2, 1), "network", ANA, USDC(1_200)),
+    payment(at(2, 2), USDC(1_000)),
+  ];
+  const first = run(1, events).pools.network;
+  assert.deepEqual(first.accounts, [
+    { account: ANA, earned: USDC(1_000), claimed: USDC(1_200), cumulative: USDC(1_200), toRecover: USDC(200) },
+  ]);
+  const second = run(2, events).pools.network;
+  assert.equal(second.tree?.claims[0]?.cumulativeAmount, USDC(2_000));
+  assert.equal(second.accounts[0]?.toRecover, 0n);
+});
+
+test("overpaid by 200 with no spare money: others keep their full amount and the Safe must add 200", () => {
+  // BEN should never have been paid. ANA earned all 1,440 the pool took in; BEN claimed 200 of it.
+  const p = run(1, [payment(at(1, 2), 0n, USDC(1_440)), claimed(at(2, 1), "builder", BEN, USDC(200))], {
+    people: [{ account: ANA }],
+  }).pools.builder;
+  assert.deepEqual(p.accounts.map((a) => [a.account, a.cumulative]), [
+    [ANA, USDC(1_440)],
+    [BEN, USDC(200)],
+  ]);
+  assert.equal(p.total, USDC(1_640));
+  assert.equal(p.topUpNeeded, USDC(200));
+});
+
+test("a top-up that covers an overpayment closes the gap, and stays closed in the next period", () => {
+  // BEN left on day 5 but was paid for all of period 1: 1,440 claimed, 1,440 x 5 / 14 = 514.285714 earned.
+  // ANA's corrected total for the two periods is all the rest, so the pool is 925.714286 short.
+  const people = [{ account: ANA }, { account: BEN, departure: { date: date(1, 5), type: "voluntary" } }];
+  const events = [
+    payment(at(1, 2), 0n, USDC(3_000)),
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", BEN, USDC(1_440)),
+    payment(at(2, 3), 0n, USDC(2_000)),
+  ];
+  const before = run(2, events, { people });
+  assert.equal(before.pools.builder.topUpNeeded, 925_714_286n);
+  events.push(topUp(at(3, 1), "builder", 925_714_286n));
+  const after = run(2, events, { people });
+  assert.equal(after.pools.builder.topUpNeeded, 0n);
+  assert.equal(after.pools.builder.tree?.root, before.pools.builder.tree?.root);
+  events.push(posted(at(3, 2), "builder", 2), payment(at(3, 3), 0n, USDC(2_000)));
+  assert.equal(run(3, events, { people }).pools.builder.topUpNeeded, 0n);
+});
+
+test("23.68 overpaid while the pool is short: the Safe adds 23.68, not the whole payroll", () => {
+  // Both owed 4,320 for a full period; BEN left on day 5 and is owed 1,542.857142. Clients paid 100 in each period.
+  // Period 1 pays BEN 100 x 1,542.857142 / 5,862.857142 = 26.315789(4), and he has claimed 50: 23.684211 too much.
+  const people = [
+    { account: ANA, level: "3.000" },
+    { account: BEN, level: "3.000", departure: { date: date(1, 5), type: "voluntary" } },
+  ];
+  const events = [
+    payment(at(1, 2), 0n, USDC(100)),
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", BEN, USDC(50)),
+    payment(at(2, 3), 0n, USDC(100)),
+  ];
+  const { overpaid } = topUpFor(2, events, people);
+  assert.deepEqual(overpaid, { amount: 23_684_211n, hold: { fromPeriod: 2, amount: 23_684_211n } });
+
+  const paid = [...events, topUp(at(3, 1), "builder", 23_684_211n)];
+  const held = [{ fromPeriod: 2, usdc: "23.684211" }];
+  const p = run(2, paid, { people, held });
+  assert.equal(p.pools.builder.topUpNeeded, 0n);
+  assert.deepEqual(p.periods[1]?.builder.people, run(2, events, { people }).periods[1]?.builder.people);
+  // Without the line in the payroll file, the money goes to ANA's regular pay and the gap stays. She then has 73.684210
+  // and 123.684211, and BEN 50. That is 247.368421, and the pool got 223.684211.
+  assert.equal(run(2, paid, { people }).pools.builder.topUpNeeded, 23_684_210n);
+  // It stays held in a later short period, until an entry frees it.
+  const later = [...paid, posted(at(3, 2), "builder", 2), payment(at(3, 3), 0n, USDC(100))];
+  assert.equal(run(3, later, { people, held }).periods[2]?.builder.people[0]?.regular, USDC(100));
+  const freed = [...held, { fromPeriod: 3, usdc: "0" }];
+  assert.equal(run(3, later, { people, held: freed }).periods[2]?.builder.people[0]?.regular, 123_684_211n);
+});
+
+test("money already in the pool lowers what the Safe is asked to add", () => {
+  // Clients pay ANA's 1,440 in both periods, and 100 of top-ups is unspent. BEN should never have been paid and has
+  // claimed 300: 200 more is needed, and all 300 must be held.
+  const events = [
+    payment(at(1, 2), 0n, USDC(1_440)),
+    topUp(at(1, 3), "builder", USDC(100)),
+    posted(at(2, 1), "builder", 1),
+    claimed(at(2, 2), "builder", BEN, USDC(300)),
+    payment(at(2, 3), 0n, USDC(1_440)),
+  ];
+  assert.deepEqual(topUpFor(2, events, [{ account: ANA }]).overpaid, {
+    amount: USDC(200),
+    hold: { fromPeriod: 2, amount: USDC(300) },
+  });
+});
+
+test("the same events in the same files give the same roots, also after a later period has started", () => {
+  const events = [payment(at(1, 2), USDC(700), USDC(3_000)), ...active, ...activeFrom(at(1, 8), BEN, node(2))];
+  const later = [payment(at(2, 2), USDC(9), USDC(9)), ...activeFrom(at(2, 3), BEN, node(3))];
+  const people = [{ account: ANA }];
+  const first = run(1, events, { people }).pools;
+  const again = run(1, [...events, ...later], { people }).pools;
+  assert.equal(again.network.tree?.root, first.network.tree?.root);
+  assert.equal(again.builder.tree?.root, first.builder.tree?.root);
+});
+
+const asJson = (value: unknown) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v));
+
+const topUpFor = (period: number, events: PayoutEvent[], people: TestPerson[]) =>
+  builderTopUp(
+    events,
+    parsePayroll(payrollText(people), calendar),
+    parseDormancy(dormancyText([])),
+    calendar,
+    period,
+    at(period + 1, 2),
+  );
+
+/** What the report is made from, for a run of `period`. */
+function reportInput(period: number, events: PayoutEvent[], people: TestPerson[], previousPeople?: TestPerson[]): ReportInput {
+  const before = run(period, events, { people: previousPeople ?? people });
+  const payout = run(period, events, { people });
+  const { root, totalCumulative: total } = before.pools.builder.tree as PoolTree;
+  return {
+    period,
+    calendar,
+    config: { chainId: 84532, paymentPool: ANA, skypierVPN: BEN, fromBlock: 0, logBlockRange: 1, period1Start: "" },
+    block: { number: 1, hash: node(1), time: at(2, 2) },
+    fileHashes: { payroll: "aa", dormancy: "bb" },
+    payout,
+    claimFiles: 3,
+    posted: { network: undefined, builder: { root, total, periodEnd: calendar.endTime(period) } },
+    paused: false,
+    pauseFirst: undefined,
+    topUp: topUpFor(period, events, people),
+    staffAccounts: people.flatMap((p) => p.account ?? p.accounts?.map((a) => a.account as Address) ?? []),
+    changes:
+      previousPeople &&
+      changesSince(
+        {
+          result: asJson(before),
+          config: '{"period1Start":"2027-01-04"}',
+          payroll: payrollText(previousPeople),
+          dormancy: dormancyText([]),
+        },
+        payout,
+        {
+          config: '{"period1Start":"2027-01-04"}',
+          payroll: payrollText(people),
+          dormancy: dormancyText([{ nodeId: node(1), date: date(1, 5) }]),
+        },
+      ),
+  };
+}
+const builderPay = [payment(at(1, 2), 0n, USDC(3_000))];
+
+test("the report gives the exact shortfall, and how to cover it while that is still possible", () => {
+  // Owed 3,600, the pool has 3,000.
+  const people = [{ account: ANA, level: "2.500" }];
+  const input = { ...reportInput(1, builderPay, people, people), posted: { network: undefined, builder: undefined } };
+  const open = warnings(input).join("\n");
+  assert.match(open, /shortfall: 600\.000000 USDC/);
+  assert.match(open, /add 600\.000000 USDC \(600\.000000 for period 1\): approve .*fundPool with pool 1 and 600000000 base units/);
+  // Once the period has a root, a top-up counts for a later period, so the report must not ask for one.
+  const closed = warnings(reportInput(1, [...builderPay, posted(at(2, 1), "builder", 1)], people)).join("\n");
+  assert.match(closed, /shortfall: 600\.000000 USDC.*already posted/);
+  assert.doesNotMatch(closed, /fundPool/);
+});
+
+test("nobody paid in period 1, so it has no root: the report asks for both periods' pay in one amount", () => {
+  // ANA is owed 1,440 for each period. Clients paid 440 in period 2. A top-up fills period 1 first.
+  const events = [payment(at(2, 2), 0n, USDC(440))];
+  const people = [{ account: ANA }];
+  assert.deepEqual(topUpFor(2, events, people), {
+    overpaid: undefined,
+    regularPay: [
+      { period: 1, amount: USDC(1_440) },
+      { period: 2, amount: USDC(1_000) },
+    ],
+  });
+  const paid = run(2, [...events, topUp(at(3, 1), "builder", USDC(2_440))], { people });
+  assert.equal(paid.pools.builder.total, USDC(2_880));
+});
+
+test("the report lists file changes, past amounts that changed, and who can still claim the old amount", () => {
+  // ANA was entered at level 2.000 (2,880 + a 120 bonus) and is corrected to 1.000 (1,440 + 1,560).
+  // BEN was missing: with him, both are owed 1,440 and share the 120 left.
+  const input = reportInput(1, builderPay, [{ account: ANA }, { account: BEN }], [{ account: ANA, level: "2.000" }]);
+  assert.deepEqual(input.changes?.pastAmounts, [
+    { pool: "builder", period: 1, account: ANA, before: USDC(3_000), now: USDC(1_500) },
+    { pool: "builder", period: 1, account: BEN, before: 0n, now: USDC(1_500) },
+  ]);
+  assert.deepEqual(input.changes?.lowered, [
+    { pool: "builder", account: ANA, before: USDC(3_000), now: USDC(1_500) },
+  ]);
+  assert.deepEqual(input.changes?.files.map((c) => c.split(":")[0]), [
+    "payroll, changed",
+    "payroll, added",
+    "dormancy list, added",
+  ]);
+  const found = warnings({ ...input, paused: true }).join("\n");
+  assert.match(found, /already paid have changed/);
+  assert.match(found, /This payout lowers what \S+ can claim from the Builder Pool in all from 3,000\.000000 to 1,500\.000000\. It was calculated while PaymentPool was paused/);
+  assert.match(found, /unpause it in the same Safe transaction as the roots, after them/);
+  assert.doesNotMatch(found, /isn't what the previous payout folder/);
+});
+
+test("a payout that lowers an amount, or could without anyone seeing it, needs a pause", () => {
+  const level = (level: string) => [{ account: ANA, level }];
+  const { posted, changes } = reportInput(1, builderPay, level("1.000"), level("1.000"));
+  assert.equal(whyPause(posted, changes), undefined);
+  const none = { network: undefined, builder: undefined };
+  // Nothing on-chain, so nobody can claim yet: the first payout, or a folder that was never posted.
+  assert.equal(whyPause(none, undefined), undefined);
+  assert.equal(whyPause(none, changes), undefined);
+
+  // ANA earns 1,440 at level 1.000 and gets the other 1,560 as a bonus either way, so only BEN's arrival lowers her.
+  const lower = reportInput(1, builderPay, [...level("1.000"), { account: BEN }], level("1.000"));
+  assert.match(whyPause(lower.posted, lower.changes) ?? "", /lowers what \S+ can claim .* from 3,000\.000000 to 1,500\.000000/);
+  // The next period pays her more than she loses, so whatever she claims in between is covered.
+  assert.equal(whyPause(posted, { ...lower.changes, lowered: [] } as Changes), undefined);
+
+  // Nobody can tell: no previous folder, or another root on-chain than the one in it. A wrong total alone is no reason.
+  assert.match(whyPause(posted, undefined) ?? "", /no `--previous` folder was given/);
+  const right = posted.builder as PostedRoot;
+  assert.match(whyPause({ ...none, builder: { ...right, root: node(5) } }, changes) ?? "", /Builder Pool: the root on-chain/);
+  assert.match(whyPause({ network: right, builder: right }, changes) ?? "", /Network Pool: the root on-chain/);
+  assert.equal(whyPause({ ...none, builder: { ...right, total: right.total + 1n } }, changes), undefined);
+});
+
+test("the report of a payout that needs a pause holds nothing to post, and names a deleted leaver first", () => {
+  const input = reportInput(1, builderPay, [{ account: ANA }], [{ account: ANA, level: "2.000" }, { account: BEN }]);
+  const refused = { ...input, pauseFirst: "Because." };
+  const found = warnings(refused);
+  assert.equal(found.length, 2);
+  assert.match(found[0] ?? "", /^\*\*Stop:/);
+  assert.match(found[1] ?? "", /^\*\*Post nothing yet\.\*\* Because\. Otherwise, first check .*pause PaymentPool/);
+  const text = writeReport(refused);
+  assert.match(text, /## What the Safe posts\n\n\*\*Nothing from this run\.\*\*\n\n## Overpaid accounts/);
+  assert.doesNotMatch(text, new RegExp(input.payout.pools.builder.tree?.root as string));
+  assert.match(writeReport(input), new RegExp(input.payout.pools.builder.tree?.root as string));
+});
+
+test("the report stops the admin when someone is gone from the payroll file", () => {
+  // BEN's wallet was edited to another one, or he was deleted: either way his past pay is given to others.
+  const before = [{ account: ANA }, { account: BEN }];
+  const gone = warnings(reportInput(1, builderPay, [{ account: ANA }], before))[0] ?? "";
+  assert.match(gone, new RegExp(`^\\*\\*Stop:\\*\\* ${BEN} was in the payroll file`));
+  // Without the previous folder, his claim on-chain gives it away.
+  const claimedBefore = [...builderPay, claimed(at(2, 1), "builder", BEN, USDC(200))];
+  assert.match(warnings(reportInput(1, claimedBefore, [{ account: ANA }]))[0] ?? "", /Stop:/);
+  // A new wallet added the right way raises no alarm.
+  const moved = [{ accounts: [{ fromPeriod: 1, account: BEN }, { fromPeriod: 2, account: ANA }] }];
+  assert.doesNotMatch(warnings(reportInput(1, builderPay, moved, [{ account: BEN }])).join("\n"), /Stop:/);
+});
+
+test("money arrives between the run and the posting: the report says the posting was right", () => {
+  // The pool has 1,000. Someone adds 0.01 after the run, just before its root is posted, so it counts for period 1.
+  const people = [{ account: ANA }];
+  const files = { config: "{}", payroll: payrollText(people), dormancy: dormancyText([]) };
+  const paid = payment(at(1, 2), 0n, USDC(1_000));
+  const before = run(1, [paid], { people });
+  const { root, totalCumulative: total, periodEnd } = before.pools.builder.tree as PoolTree;
+  const cent = topUp(at(2, 1, 100), "builder", 10_000n);
+  const payout = run(1, [paid, cent, posted(at(2, 1, 200), "builder", 1, total)], { people });
+  assert.equal(payout.pools.builder.total, USDC(1_000) + 10_000n);
+  const report = (onChain: PostedRoot | undefined, now = payout, period = 1) => {
+    const changes = changesSince({ result: asJson(before), ...files }, now, files);
+    return writeReport({ ...reportInput(1, [paid], people), period, payout: now, changes, posted: { network: undefined, builder: onChain } });
+  };
+  const right = { root, total, periodEnd };
+  assert.match(report(right), /previous folder was posted right\*\*, so its claim files can be sent.* leave it: the next payout adds the/);
+  // Not if a value was wrong, if nothing is on-chain, or for the next period's payout.
+  assert.doesNotMatch(report({ ...right, total: total - 1n }), /posted right\*\*/);
+  assert.doesNotMatch(report(undefined), /posted right\*\*/);
+  assert.doesNotMatch(report(right, run(2, [paid, cent], { people }), 2), /posted right\*\*/);
+  // Nor if the previous run had nothing to post, and a corrected file now gives someone pay.
+  const nothing = { ...files, result: asJson(run(1, [paid])) };
+  const first = { ...reportInput(1, [paid], people), payout: before, changes: changesSince(nothing, before, files) };
+  assert.doesNotMatch(writeReport({ ...first, posted: { network: undefined, builder: undefined } }), /posted right\*\*/);
+  // Leaving it is no option if someone's amount goes down: the old root would keep paying it.
+  const lower = report(right, run(1, [payment(at(1, 2), 0n, USDC(900))], { people }));
+  assert.match(lower, /posted right\*\*/);
+  assert.doesNotMatch(lower, /leave it/);
+});
+
+test("the report shows everyone's amounts for each period the previous payout didn't cover", () => {
+  const events = [1, 2, 3].map((period) => payment(at(period, 2), 0n, USDC(2_000)));
+  const people = [{ account: ANA }];
+  const files = { config: "{}", payroll: payrollText(people), dormancy: dormancyText([]) };
+  const now = run(3, events, { people });
+  const shown = (previousPeriod: number | undefined) => {
+    const previous = previousPeriod && { result: asJson(run(previousPeriod, events, { people })), ...files };
+    const input = { ...reportInput(3, events, people), changes: previous ? changesSince(previous, now, files) : undefined };
+    return [...writeReport(input).matchAll(/## Builder Pool, period (\d)/g)].map((m) => Number(m[1]));
+  };
+  assert.deepEqual(shown(3), [3]); // A correction
+  assert.deepEqual(shown(2), [3]);
+  assert.deepEqual(shown(1), [2, 3]); // Period 2's payday was skipped.
+  assert.deepEqual(shown(undefined), [1, 2, 3]);
+});
+
+test("the report lists a changed setting", () => {
+  const files = { payroll: payrollText([]), dormancy: dormancyText([]) };
+  const payout = run(1, []);
+  const before = { ...files, result: asJson(payout), config: '{"chainId":84532,"period1Start":"2027-01-04"}' };
+  const now = { ...files, config: '{"chainId":84532,"period1Start":"2027-01-11"}' };
+  assert.deepEqual(changesSince(before, payout, now).files, ["config, period1Start: 2027-01-04 → 2027-01-11"]);
+});
+
+test("the report says when the previous folder isn't the payout that was posted, or is missing", () => {
+  const input = reportInput(1, builderPay, [{ account: ANA }], [{ account: ANA }]);
+  assert.deepEqual(warnings(input), []);
+  // One wrong value is enough, because someone copies all of them into the Safe by hand.
+  const right = input.posted.builder as PostedRoot;
+  for (const wrong of [{ root: node(5) }, { total: right.total + 1n }, { periodEnd: calendar.endTime(0) }]) {
+    const posted = { ...input.posted, builder: { ...right, ...wrong } };
+    assert.match(warnings({ ...input, posted })[0] ?? "", /isn't what the previous payout folder says to post/);
+  }
+  assert.match(warnings({ ...input, posted: { network: undefined, builder: undefined } })[0] ?? "", /on-chain \(nothing\)/);
+  assert.match(warnings({ ...input, changes: undefined })[0] ?? "", /no previous payout folder was given/);
+  // Before the first root too: a run that posted nothing also has a folder to compare with.
+  const nothingPosted = { network: undefined, builder: undefined };
+  assert.match(warnings({ ...input, changes: undefined, posted: nothingPosted })[0] ?? "", /right only for the very first run/);
+});
+
+test("the report says when a root has an odd period end", () => {
+  const input = reportInput(1, builderPay, [{ account: ANA }], [{ account: ANA }]);
+  const withEnd = (periodEnd: number) => {
+    const builder = { ...(input.posted.builder as PostedRoot), periodEnd };
+    return warnings({ ...input, posted: { ...input.posted, builder } }).join("\n");
+  };
+  assert.match(withEnd(calendar.endTime(1) - 5), /not the end of a period/);
+});
+
+test("the report says when money held for overpaid accounts can be freed", () => {
+  const people = [{ account: ANA }];
+  const events = [...builderPay, topUp(at(1, 3), "builder", USDC(100))];
+  const held = [{ fromPeriod: 1, usdc: "100" }];
+  const input = { ...reportInput(1, events, people, people), payout: run(1, events, { people, held }) };
+  assert.match(warnings(input).join("\n"), /100\.000000 USDC is held.*only 0\.000000 is.*from period 2\./);
+});
+
+test("the report lists an overpaid staff account, the amount to recover, the notice and the top-up", () => {
+  const events = [...builderPay, claimed(at(2, 1), "builder", BEN, USDC(200)), posted(at(2, 1), "builder", 1)];
+  const text = writeReport(reportInput(1, events, [{ account: ANA }], [{ account: ANA }]));
+  assert.match(text, new RegExp(`Builder Pool \\| ${BEN} \\| 200.000000 \\| 0.000000 \\| 200.000000`));
+  assert.match(text, /notice the law requires/);
+  assert.match(text, /approve PaymentPool to spend 200000000 .*fundPool with pool 1 and 200000000 base units.*`\{ "fromPeriod": 2, "usdc": "200\.000000" \}`/);
+  assert.match(text, /Network Pool: post nothing/);
+});
+
+test("amounts are written with all six decimals", () => {
+  assert.equal(usdc(0n), "0.000000");
+  assert.equal(usdc(1n), "0.000001");
+  assert.equal(usdc(1_285_714_285n), "1,285.714285");
+  assert.equal(usdc(1_234_567_000_000n), "1,234,567.000000");
+});

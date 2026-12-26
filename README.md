@@ -3,7 +3,7 @@
 Smart contracts for Skypier, a decentralized VPN built on libp2p. Clients pay in USDC on Base. Independent operators run VPN nodes and are paid from that revenue. Staff are paid from a separate pool.
 
 > **Status:** design v2, Core MVP in development for Base Sepolia (testnet).
-> **Source of truth:** the Skypier "Smart Contract Development" spec in Notion (Version 2.0). This README is a snapshot of it as of 2026-11-23. If they disagree, the spec wins.
+> **Source of truth:** the Skypier "Smart Contract Development" spec in Notion (Version 2.0). This README is a snapshot of it as of 2026-12-22. If they disagree, the spec wins.
 
 ---
 
@@ -46,6 +46,7 @@ flowchart LR
 
     SAFE[(Admin Safe<br/>2-of-3)]
     SCRIPT[[Payout script<br/>off-chain, every 2 weeks]]
+    FILES[[Payroll file and<br/>dormancy list, private]]
     NODE[[VPN node<br/>Go, libp2p]]
 
     C -- payForAccess --> PP
@@ -56,10 +57,10 @@ flowchart LR
     NODE -- isValid? --> CT
     PP -. events .-> SCRIPT
     VPN -. events .-> SCRIPT
+    FILES --> SCRIPT
     SCRIPT -- Merkle roots --> SAFE
     SAFE -- setMerkleRoot --> PP
     O -- claim --> PP
-    V -- claim --> PP
     S -- claim --> PP
     SAFE -- admin roles --> PP & CT & VPN
     VE -. stake check .-> VPN
@@ -88,6 +89,7 @@ Design rules:
 | `ValidatorEscrow` | USDC stake per node and per validator, 14-day unbonding (7–30 day bounds), slashing to the treasury | UUPS | Pre-mainnet |
 | `HumanResources` | Staff records (level 1.000–6.999, work class, job family, start and departure dates, departure type), base rate, approval tiers, `offboard` | UUPS | Pre-mainnet |
 | `SkypierToken` | $SKP: ERC-20 + Permit + Votes; minted only by an emissions contract; 5% yearly limit, 10% hard ceiling; 1,500,000 starting supply in the treasury | No | Pre-mainnet |
+| `SkypierMembership` | Non-transferable ERC-721: one membership token per member per type (Staff, Operator, Validator), minted and burned with the role | Not decided | Pre-mainnet |
 
 Later contracts (Phase 2): SKPC credits (ERC-7818), `SkypierBadges` (recognition badges), $SKP staking and emissions, investor ledger, sponsor vaults (ERC-4626 + ERC-721 positions), stake grant or lending, DAO, Diamond (ERC-2535) app layer, pluggable pricing.
 
@@ -100,23 +102,25 @@ flowchart TD
     PAY[Client pays USDC<br/>beta: 5 USDC per 30 days] --> SPLIT{PaymentPool split}
     SPLIT -- 70% --> NP[Network Pool]
     SPLIT -- 30%, takes rounding remainder --> BP[Builder Pool]
-    NP --> NPR[Equal share per active operator account<br/>and per validator, pro rata by days active]
+    NP --> NPR[Equal share per active operator account,<br/>pro rata by days active]
     BP --> R1[1. Regular pay]
     R1 --> R2[2. Investors: 50% of the rest<br/>Phase 2]
-    R2 --> R3[3. Bonuses: the rest, by bonus weight]
+    R2 --> R3[3. Bonuses: the client money left, by bonus weight]
 ```
 
 **Every two weeks:** the payout script computes each recipient's lifetime earnings per pool. The Safe posts one Merkle root per pool. Recipients claim the difference and pay their own gas. Payout rounding remainders stay in their pool.
 
-**Network Pool (MVP rule).** An operator account is active from the day its first node is validated until it has no operational nodes. A validator is active between `setValidatorStatus(true)` and `(false)`, except while a slash leaves its stake below the requirement.
+**Network Pool (MVP rule).** Each period shares only the Network Pool's part of that period's client payments. A full share is that income ÷ the operator accounts with at least one counted day, and each account earns its counted days ÷ 14 of it. A UTC day counts if, when it ends, the account has an operational node that wasn't dormant (offline) that day. The unearned part, leftovers and top-ups stay in the pool. Staff validators get no share. From Pre-mainnet, community validators also earn one: active between `setValidatorStatus(true)` and `(false)`, except while a slash leaves their stake below the requirement.
 
 **Builder Pool.**
 
 1. *Regular pay* = 20 USDC/hour × 8 hours × level × days per two weeks (Full Time 9, Full Time Flex 7, Part Time 5). Pro rata in the period someone starts or leaves, or a layoff's 78 weeks end. Laid-off staff keep regular pay for 78 weeks.
 2. *Investors* get 50% of what remains (Phase 2).
-3. *Bonuses* go by weight. A current employee's weight is level × days ÷ 9 (pro rata in partial periods). Each active recognition badge (Phase 2) adds 1.5 (Full Time), 1 (Flex) or 0.75 (Part Time). Laid-off staff keep badge weight only. Voluntary leavers and for-cause dismissals get nothing. If the total weight is 0, the pot stays in the pool.
+3. *Bonuses* go by weight. A current employee's weight is level × days ÷ 9 (pro rata in the period they start or are laid off). Each active recognition badge (Phase 2) adds 1.5 (Full Time), 1 (Flex) or 0.75 (Part Time). Laid-off staff keep badge weight only. Voluntary leavers and for-cause dismissals get nothing, also not for the period they leave in. If the total weight is 0, the pot stays in the pool.
 
-In the Core MVP, the payout script reads levels, work classes and dates from a payroll file the Safe signs off. `HumanResources` replaces the file in Pre-mainnet.
+Top-ups with `fundPool` pay regular pay only, never bonuses.
+
+In the Core MVP, the payout script reads levels, work classes and dates from a payroll file the Safe signs off, and offline nodes from a dormancy list. Both are private and never in this repo. `HumanResources` replaces the file in Pre-mainnet.
 
 If the pool can't cover regular pay, everyone gets the same percentage of what they're owed. Investors and bonuses get nothing that period, and unpaid pay isn't carried forward.
 
@@ -148,9 +152,9 @@ No one can act on their own wallet or level. Every approval records the approver
 
 | Phase | Meaning | Contents |
 | --- | --- | --- |
-| **Core MVP** | The least that lets the network run on Base Sepolia | Safe, `ClientToken` (id 1), `PaymentPool`, `SkypierVPN`, payout script with a payroll file, staff validators without stake, node access check in the Go node ([skypier-vpn](https://github.com/SkyPierIO/skypier-vpn)) |
-| **Pre-mainnet** | Required before real money; starts after two clean payout periods on the testnet | `ValidatorEscrow`, `HumanResources` and staff tiers, community validators, pricing contract and `permit`, `SkypierToken`, external audit, mainnet stake amounts |
-| **Phase 2** | Designed, built after mainnet is stable | Beta Tester badge, recognition badges, SKPC, $SKP staking and emissions, $SKP payments, investors, sponsor vaults, DAO, Diamond apps |
+| **Core MVP** | The least that lets the network run on Base Sepolia | Safe, `ClientToken` (id 1), `PaymentPool`, `SkypierVPN`, payout script with a payroll file and a dormancy list, staff validators without stake, node access check in the Go node ([skypier-vpn](https://github.com/SkyPierIO/skypier-vpn)) |
+| **Pre-mainnet** | Required before real money; starts after two clean payout periods on the testnet | `ValidatorEscrow`, `HumanResources` and staff tiers, community validators, pricing contract and `permit`, `SkypierToken`, `SkypierMembership`, external audit, mainnet stake amounts |
+| **Phase 2** | Designed, built after the MVP is stable | Beta Tester badge, recognition badges, SKPC, $SKP staking and emissions, $SKP payments, investors, sponsor vaults, DAO, Diamond apps |
 | **Circle back** | Design not finished | Proof of bandwidth and a usage-based Network Pool, mAPR and the operator onboarding bonus, final stake asset, SLA criteria, Proof of Identity |
 
 ---
@@ -180,7 +184,7 @@ Current decisions only. The full log, including replaced decisions, is in the No
 | Payouts off-chain, claimed against Merkle roots | On-chain loops hit gas limits; one failing recipient could block everyone |
 | One Merkle root and balance per pool | A mistake in one pool can't drain another |
 | 70% Network Pool, 30% Builder Pool | From the Launch Plan |
-| MVP Network Pool: equal share per active operator account and validator, pro rata by days active | Simplest fair rule until bandwidth can be verified; no full share for a partial period |
+| MVP Network Pool: equal share per active operator account, pro rata by days active | Simplest fair rule until bandwidth can be verified; no full share for a partial period |
 | Active = first node validated until no operational nodes; slashed below stake = inactive | Pay starts when a node can serve traffic; slashing has the same effect on operators and validators |
 | Payout rounding remainders stay in their pool | Every payout-script version handles rounding the same way |
 
@@ -216,7 +220,7 @@ Current decisions only. The full log, including replaced decisions, is in the No
 | Keep ERC20Votes; the treasury never delegates | The token can't be upgraded later; DAO voting will use another mechanism |
 | No peg to USDC | A peg needs reserves to defend; dollar-priced credits give users stable prices instead |
 | SKPC: non-transferable credit worth $0.01 of service, ERC-7818 | Stable prices; each grant has its own expiry |
-| Referrer recorded once on first payment or registration; MVP referrals credited later; no BD commission | Fixed referrers can't be swapped to redirect rewards; one referral reward for everyone |
+| Referrer recorded once on first payment or registration; testnet referrals earn nothing; no BD commission | Fixed referrers can't be swapped to redirect rewards; one referral reward for everyone |
 
 ---
 
@@ -255,7 +259,7 @@ forge test            # unit, fuzz and invariant tests
 forge fmt --check
 ```
 
-CI runs the same checks plus Slither on every pull request.
+CI runs the same checks plus Slither on every pull request, and the payout script's tests. How to run the payout script: [payout/README.md](payout/README.md).
 
 Deployment scripts will live in `script/` once written.
 
@@ -265,6 +269,6 @@ Deployment scripts will live in `script/` once written.
 
 - The Safe holds every admin role; the deploy script must leave the deployer with none.
 - Payments and claims can be paused by the Safe.
-- `ClientToken`: only `PaymentPool` holds `MINTER_ROLE`, granted by the Safe after `PaymentPool` is deployed. State is written before a mint or transfer calls the receiver's ERC-1155 hook, and the three functions that change a token or an expiry (`extendAccess`, `burnClientToken`, `adminTransfer`) are `nonReentrant`.
-- `PaymentPool`: USDC leaves only through `claim` and `claimMany`, to the caller, and no pool can pay out more than it received. Payment state is written before ClientToken's mint calls the payer, and `payForAccess`, `fundPool`, `claim` and `claimMany` are `nonReentrant`. There is no sweep: USDC sent without `fundPool` stays in the contract until an upgrade adds recovery. Change `unitLength` or `fullTermBonus` only while paused, since `maxPayment` protects the price but not the time bought.
+- `ClientToken`: only `PaymentPool` holds `MINTER_ROLE`, granted by the Safe when payout period 1 starts, so no client can pay earlier. State is written before a mint or transfer calls the receiver's ERC-1155 hook, and the three functions that change a token or an expiry (`extendAccess`, `burnClientToken`, `adminTransfer`) are `nonReentrant`.
+- `PaymentPool`: USDC leaves only through `claim` and `claimMany`, to the caller, and no pool can pay out more than it received. Payment state is written before ClientToken's mint calls the payer, and `payForAccess`, `fundPool`, `claim` and `claimMany` are `nonReentrant`. There is no sweep: USDC sent without `fundPool` stays in the contract until an upgrade adds recovery. Change `unitLength`, `maxUnits` or `fullTermBonus` only while paused, and wait at least one hour before unpausing, since `maxPayment` protects the price but not the time bought.
 - Not audited. Don't use with real funds until the pre-mainnet phase, including an external audit, is complete.

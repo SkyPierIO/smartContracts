@@ -1,0 +1,27 @@
+{
+  "name": "skypier-payout",
+  "private": true,
+  "description": "Computes Skypier's biweekly payouts and the Merkle trees the Safe posts. Holds no key and sends no transaction.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "payout": "node src/main.ts",
+    "check": "python3 check/recalculate.py",
+    "typecheck": "tsc",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:chain": "node --test test/chain/local-chain.test.ts"
+  },
+  "dependencies": {
+    "@openzeppelin/merkle-tree": "1.0.8",
+    "viem": "2.58.15"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.0",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "uuid": "11.1.1"
+  }
+}
