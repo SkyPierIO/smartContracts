@@ -10,7 +10,7 @@ import type { Address, Hex } from "viem";
 
 import type { PayoutEvent, PoolName } from "../src/events.ts";
 import type { Dormancy, Payroll } from "../src/files.ts";
-import { parseDormancy, parsePayroll } from "../src/files.ts";
+import { heldIn, parseDormancy, parsePayroll } from "../src/files.ts";
 import type { Payout } from "../src/payout.ts";
 import { builderTopUp, computePayout, holdFrom } from "../src/payout.ts";
 import { usdc } from "../src/report.ts";
@@ -134,6 +134,12 @@ function simulate(seed: number, generous: boolean) {
 
     // After the period: run, top up if asked, run again, post.
     const now = at(period + 1, 1, 3_600);
+    // Sometimes clients pay before the script runs. That money belongs to the next period.
+    if (chance(0.3)) {
+      const amount = BigInt(int(5e8));
+      events.push(payment(now - 60, 0n, amount));
+      pools.builder.received += amount;
+    }
     // In chain order; events of one second stay in the order they were made.
     const inOrder = () => events.toSorted((a, b) => a.time - b.time);
     const compute = () => computePayout(inOrder(), ...read(), calendar, period);
@@ -141,18 +147,36 @@ function simulate(seed: number, generous: boolean) {
     const asked = builderTopUp(inOrder(), ...read(), calendar, period, now);
     if (payout.periods.at(-1)?.builder.shortfall !== 0n) ++seen.shortfalls;
     if (payout.pools.network.topUpNeeded > 0n) add("network", now, payout.pools.network.topUpNeeded);
-    if (asked.overpaid !== undefined) {
-      const excess = payout.pools.builder.accounts.reduce((sum, a) => sum + a.toRecover, 0n);
-      assert.ok(asked.overpaid.amount <= excess, `period ${period}: asked for more than was overpaid`);
-      add("builder", now, asked.overpaid.amount);
-      const [file] = read();
-      files.held = holdFrom(file, asked.overpaid.hold).map((h) => ({
-        fromPeriod: h.fromPeriod,
-        usdc: usdc(h.amount).replaceAll(",", ""),
-      }));
-      ++seen.covered;
+    // One of the two, never both: full regular pay covers overpaid accounts too.
+    const step = (generous ? asked.regularPay : undefined) ?? asked.overpaid;
+    if (step !== undefined) {
+      if (step.amount > 0n) {
+        // One base unit less isn't enough.
+        const almost = [...inOrder(), topUp(now, "builder", step.amount - 1n)];
+        const [file, list] = read();
+        const held = step.hold === undefined ? file : { ...file, heldForOverpaid: holdFrom(file, step.hold) };
+        const left = builderTopUp(almost, held, list, calendar, period, now);
+        const available = (list: PayoutEvent[]) =>
+          computePayout(list, held, read()[1], calendar, period).periods.reduce((total, p) => total + p.builder.available, 0n);
+        const enough = [...inOrder(), topUp(now, "builder", step.amount)];
+        assert.ok(
+          left.overpaid !== undefined || (generous && left.regularPay !== undefined) || available(almost) < available(enough),
+          `period ${period}: asked for too much`,
+        );
+        add("builder", now, step.amount);
+      }
+      if (step.hold !== undefined) {
+        if (step.hold.amount < heldIn(read()[0], step.hold.fromPeriod)) ++seen.freed;
+        files.held = holdFrom(read()[0], step.hold).map((h) => ({
+          fromPeriod: h.fromPeriod,
+          usdc: usdc(h.amount).replaceAll(",", ""),
+        }));
+      }
+      if (asked.overpaid !== undefined) ++seen.covered;
     }
-    if (generous) for (const { amount } of asked.regularPay) add("builder", now, amount);
+    const left = builderTopUp(inOrder(), ...read(), calendar, period, now);
+    assert.equal(left.overpaid, undefined, `period ${period}: one step wasn't enough`);
+    if (generous) assert.equal(left.regularPay, undefined, `period ${period}: one top-up doesn't pay regular pay in full`);
     payout = compute();
     for (const name of POOLS) {
       const { topUpNeeded, received, accounts } = payout.pools[name];
@@ -173,26 +197,12 @@ function simulate(seed: number, generous: boolean) {
       const periodEnd = calendar.endTime(period);
       events.push({ time: now + 60, name: "rootPosted", pool: name, root: tree.root, total, periodEnd });
     }
-    // Money held for someone who has caught up is freed from the next period on, as the report suggests.
-    const { toRecover, held } = {
-      toRecover: payout.pools.builder.accounts.reduce((sum, a) => sum + a.toRecover, 0n),
-      held: payout.periods.at(-1)?.builder.held ?? 0n,
-    };
-    if (held > toRecover) {
-      files.held.push({ fromPeriod: period + 1, usdc: usdc(toRecover).replaceAll(",", "") });
-      ++seen.freed;
-    }
     someClaims(now + 120, 0.5);
     previous = payout;
   }
 
-  // At the end everyone can claim everything their last tree gives them, in any order.
+  // At the end everyone claims all that their last tree gives them. `claim` fails if the pool can't pay someone.
   someClaims(at(PERIODS + 2, 1), 1);
-  for (const name of POOLS) {
-    for (const [account, amount] of pools[name].tree) {
-      assert.ok((pools[name].claimedBy.get(account) ?? 0n) >= amount, "someone couldn't claim");
-    }
-  }
   return seen;
 }
 

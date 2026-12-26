@@ -13,12 +13,13 @@ import { test } from "node:test";
 import { encodeAbiParameters, keccak256, numberToHex, pad, parseAbiParameters, stringToHex, toEventSelector, getAddress } from "viem";
 import type { Address, Hex } from "viem";
 
-import type { RawLog } from "../src/events.ts";
+import type { PayoutEvent, RawLog } from "../src/events.ts";
 import { OPERATOR_ROLE, decodeLogs } from "../src/events.ts";
 import { heldIn, parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
 import { claimFiles } from "../src/claims.ts";
 import { writeFolder } from "../src/folder.ts";
 import { builderTopUp, closedThrough, computePayout, holdFrom } from "../src/payout.ts";
+import type { TopUp } from "../src/payout.ts";
 import type { TestPerson } from "./helpers.ts";
 import { ANA, BEN, CAM, at, calendar, date, dormancyText, node, payrollText, random } from "./helpers.ts";
 
@@ -40,7 +41,10 @@ function history(seed: number, periods: number) {
     logs.push({ address, time, topics, data, blockNumber: Math.floor(time / 2), logIndex: logs.length });
 
   const postRoot = (pool: number, time: number, period: number) => {
-    const data = [uint(1), uint(1), uint(calendar.endTime(period))].map((x) => x.slice(2)).join("");
+    // Now and then the Safe types a period end that isn't one.
+    const right = calendar.endTime(period);
+    const typed = time % 7 === 0 ? right - 1 : time % 7 === 1 ? Math.min(right + 3 * 86_400, time) : right;
+    const data = [uint(1), uint(1), uint(typed)].map((x) => x.slice(2)).join("");
     emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);
   };
 
@@ -201,50 +205,59 @@ test("the Python check agrees on histories of 60 periods, past the end of a layo
   }
 });
 
-test("doing once what the report asks for closes every gap, on the same 60 histories", () => {
-  const seen = { overpaid: 0, regularPay: 0, earlierPeriods: 0, samePay: 0 };
-  for (let seed = 1; seed <= 60; ++seed) {
+test("either top-up the report asks for is exactly enough, on 300 histories", () => {
+  const seen = { overpaid: 0, regularPay: 0, earlierPeriods: 0, samePay: 0, both: 0, postedPeriod: 0 };
+  for (let seed = 1; seed <= 300; ++seed) {
     const period = 1 + (seed % 4);
     const { logs, payroll, dormancy } = history(seed, period);
     const file = parsePayroll(payroll, calendar);
     const list = parseDormancy(dormancy);
     const events = decodeLogs(logs, { paymentPool: POOL, skypierVPN: VPN });
     const time = at(period + 2, 1);
-    const compute = (payrollFile = file) => computePayout(events, payrollFile, list, calendar, period);
-    const before = compute();
-    const { overpaid, regularPay } = builderTopUp(events, file, list, calendar, period, time);
-    if (overpaid !== undefined) ++seen.overpaid;
-    if (regularPay.length > 0) ++seen.regularPay;
-    if (regularPay.some((r) => r.period < period)) ++seen.earlierPeriods;
+    const first = closedThrough(events, calendar) + 1;
+    /** What the pool looks like, and what is still asked for, after `step` with `less` money. */
+    const after = ({ amount, hold }: TopUp, less = 0n) => {
+      const updated = hold === undefined ? file : { ...file, heldForOverpaid: holdFrom(file, hold) };
+      const all: PayoutEvent[] = [...events, { time, name: "topUp", pool: "builder", amount: amount - less }];
+      const { pools, periods } = computePayout(all, updated, list, calendar, period);
+      return { pools, periods, left: builderTopUp(all, updated, list, calendar, period, time), updated };
+    };
+    const before = after({ amount: 0n, hold: undefined });
+    const { overpaid, regularPay } = before.left;
 
-    // Only what the overpaid accounts need: the contract accepts the root, and nobody's pay changes.
-    events.push({ time, name: "topUp", pool: "network", amount: before.pools.network.topUpNeeded });
-    let after = compute();
-    let updated = file;
     if (overpaid !== undefined) {
-      events.push({ time, name: "topUp", pool: "builder", amount: overpaid.amount });
-      updated = { ...file, heldForOverpaid: holdFrom(file, overpaid.hold) };
-      after = compute(updated);
-      const excess = before.pools.builder.accounts.reduce((total, a) => total + a.toRecover, 0n);
-      assert.ok(overpaid.amount <= excess, `seed ${seed}: asked for more than was overpaid`);
+      ++seen.overpaid;
+      if (first > period) ++seen.postedPeriod;
+      const now = after(overpaid);
+      assert.equal(now.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
+      assert.equal(now.left.overpaid, undefined, `seed ${seed}: asked twice`);
+      if (overpaid.amount > 0n) {
+        // One base unit less leaves a gap, or takes it from regular pay.
+        const less = after(overpaid, 1n);
+        const available = (r: typeof less) => r.periods.reduce((total, p) => total + p.builder.available, 0n);
+        assert.ok(less.left.overpaid !== undefined || available(less) < available(now), `seed ${seed}: asked for too much`);
+      }
+      // Nobody's pay changes, unless the file held more than needed.
+      const open = Array.from({ length: period }, (_, i) => i + 1).filter((p) => p >= first);
+      const recover = before.pools.builder.accounts.reduce((total, a) => total + a.toRecover, 0n);
+      if (open.every((p) => heldIn(file, p) <= recover)) {
+        ++seen.samePay;
+        assert.deepEqual(now.periods.map((p) => p.builder.people), before.periods.map((p) => p.builder.people), `seed ${seed}`);
+      }
     }
-    assert.equal(after.pools.network.topUpNeeded, 0n, `seed ${seed}`);
-    assert.equal(after.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
-    // The report always starts a hold at the first period without a root. A hold that rises later than that can only
-    // be typed by hand. The new one replaces it, so part of its money pays regular pay in the periods in between.
-    const open = Array.from({ length: period }, (_, i) => i + 1).filter((p) => p > closedThrough(events, calendar));
-    const rises = open.some((p, i) => i > 0 && heldIn(file, p) > heldIn(file, p - 1));
-    if (!rises) {
-      ++seen.samePay;
-      assert.deepEqual(after.periods.map((p) => p.builder.people), before.periods.map((p) => p.builder.people), `seed ${seed}`);
+    if (regularPay !== undefined) {
+      ++seen.regularPay;
+      if (overpaid !== undefined && overpaid.amount > 0n) ++seen.both;
+      if (regularPay.parts.some((p) => p.period < period)) ++seen.earlierPeriods;
+      const now = after(regularPay);
+      assert.deepEqual(now.left, { overpaid: undefined, regularPay: undefined }, `seed ${seed}`);
+      assert.equal(now.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
+      assert.ok(now.periods.every((p) => p.period < first || p.builder.shortfall === 0n), `seed ${seed}`);
+      if (regularPay.amount > 0n) {
+        const { left } = after(regularPay, 1n);
+        assert.ok(left.regularPay !== undefined || left.overpaid !== undefined, `seed ${seed}: asked for too much`);
+      }
     }
-
-    // With the rest too, everyone in a period without a root gets full pay.
-    for (const { amount } of regularPay) events.push({ time, name: "topUp", pool: "builder", amount });
-    const full = compute(updated);
-    const closed = closedThrough(events, calendar);
-    assert.deepEqual(full.periods.filter((p) => p.period > closed && p.builder.shortfall > 0n), [], `seed ${seed}`);
-    assert.equal(full.pools.builder.topUpNeeded, 0n, `seed ${seed}`);
   }
   for (const [what, count] of Object.entries(seen)) assert.ok(count >= 3, `only ${count} histories have: ${what}`);
 });
@@ -281,6 +294,12 @@ test("the Python check refuses a result that was changed", () => {
     ["a proof", (r) => r.pools.network.tree.claims[0].proof.push(node(1))],
     ["a share", (r) => (r.periods[0].network.income += "1")],
     ["the amount to recover", (r) => (r.pools.network.accounts[0].toRecover += "1")],
+    ["what an account earned", (r) => (r.pools.network.accounts[0].earned += "1")],
+    ["what an account claimed", (r) => (r.pools.network.accounts[0].claimed += "1")],
+    ["a pool's total", (r) => (r.pools.network.total += "1")],
+    ["what a pool has paid", (r) => (r.pools.network.claimed += "1")],
+    ["all regular pay owed", (r) => (r.periods[0].builder.owed += "1")],
+    ["the top-ups used", (r) => (r.periods[0].builder.topUpsUsed += "1")],
   ];
   for (const [what, change] of changes) {
     const bad = structuredClone(good);

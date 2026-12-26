@@ -131,7 +131,7 @@ export async function checkAgainstContracts(
 
   for (const name of ["network", "builder"] as const) {
     const pool = POOLS[name];
-    const [root, received, claimed, , lastPeriodEnd] = await client.readContract({
+    const [root, received, claimed, rootTotal, lastPeriodEnd] = await client.readContract({
       ...poolView,
       functionName: "poolLedger",
       args: [pool],
@@ -140,6 +140,7 @@ export async function checkAgainstContracts(
     same(`${name} pool: received`, pools[name].received, received);
     same(`${name} pool: claimed`, pools[name].claimed, claimed);
     same(`${name} pool: root`, posted?.root ?? `0x${"0".repeat(64)}`, root);
+    same(`${name} pool: total of the root`, posted?.total ?? 0n, rootTotal);
     same(`${name} pool: last period end`, posted?.periodEnd ?? 0, lastPeriodEnd);
     for (const { account, claimed: expected } of pools[name].accounts) {
       const actual = await client.readContract({ ...poolView, functionName: "claimedOf", args: [pool, account] });

@@ -22,7 +22,7 @@ import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "./
 import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
 import { builderTopUp, computePayout } from "./payout.ts";
-import { changesSince } from "./previous.ts";
+import { changesSince, checkNoneLost } from "./previous.ts";
 import { usdc, writeReport } from "./report.ts";
 
 async function main(): Promise<void> {
@@ -62,6 +62,7 @@ async function main(): Promise<void> {
   // Some providers need more than the usual 10 seconds for a large block range.
   const client = createPublicClient({ transport: http(rpcUrl, { timeout: 60_000 }) });
   const chain = await readChain(client, config, calendar.endTime(period), console.error);
+  if (previous !== undefined) checkNoneLost(previous, chain);
   checkDormancyDates(dormancy, calendar, chain.block.time);
   const events = decodeLogs(chain.logs, config);
   const payout = computePayout(events, payroll, dormancy, calendar, period);
@@ -72,7 +73,7 @@ async function main(): Promise<void> {
   const posted = { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") };
   notOlderThan(posted, calendar, period);
   const paused = await isPaused(client, config, chain.block.number);
-  const pauseFirst = paused ? undefined : whyPause(posted, changes);
+  const pauseFirst = paused ? undefined : whyPause(posted, changes, payout);
   const claims = claimFiles(payout, config, period);
   const report = writeReport({
     period,
@@ -102,6 +103,7 @@ async function main(): Promise<void> {
         ? `${name}: no root, nobody has earned anything yet`
         : `${name}: root ${pool.tree.root}, total ${usdc(pool.total)} USDC`,
     );
+    if (pool.topUpNeeded > 0n) console.log(`${name}: don't post anything yet. The Safe must top up first, see report.md`);
   }
   console.log(`Wrote ${out}. Read report.md, then run: python3 check/recalculate.py ${out}`);
 }

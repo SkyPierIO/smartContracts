@@ -2,12 +2,13 @@
 import { getAddress } from "viem";
 import type { Address, Hex } from "viem";
 
-import type { PostedRoot } from "./chain.ts";
+import type { ChainData, PostedRoot } from "./chain.ts";
 import type { PoolName } from "./events.ts";
 import type { Payout } from "./payout.ts";
 
 /** A payout folder's files, as text. */
-export type Previous = { result: string; config: string; payroll: string; dormancy: string };
+export type Previous = Inputs & { result: string; chain: string };
+type Inputs = { config: string; payroll: string; dormancy: string };
 
 /** The parts of an earlier result.json this script reads. Amounts are text there. */
 type EarlierResult = {
@@ -30,6 +31,8 @@ export type Changes = {
   /** What the previous payout said to post, to compare with what is on-chain. */
   toPost: Record<PoolName, PostedRoot | undefined>;
   files: string[];
+  /** Dormant days that are no longer in the list. They stay dormant, so this is a mistake now or was one before. */
+  dormantDaysGone: string[];
   /** The last period the previous payout covered. */
   coveredThrough: number;
   /** Every wallet in the previous payroll file. */
@@ -43,8 +46,25 @@ export type Changes = {
   lowered: { pool: PoolName; account: Address; before: bigint; now: bigint }[];
 };
 
-export function changesSince(previous: Previous, payout: Payout, files: Omit<Previous, "result">): Changes {
+/**
+ * Finalized events never go away. One that the previous payout read and this one didn't is missing now, and the contracts
+ * can't always show that: a role taken and given back, or a node that came and went, leaves nothing to compare with.
+ */
+export function checkNoneLost(previous: Pick<Previous, "chain">, now: ChainData): void {
+  const id = ({ address, blockNumber, logIndex, topics, data }: ChainData["logs"][number]) =>
+    JSON.stringify([address, blockNumber, logIndex, topics, data]).toLowerCase();
+  const read = new Set(now.logs.map(id));
+  const lost = (JSON.parse(previous.chain) as ChainData).logs.filter((l) => l.blockNumber <= now.block.number && !read.has(id(l)));
+  if (lost.length === 0) return;
+  throw new Error(
+    `${lost.length} events that the previous payout read are missing, the first from block ${lost[0]?.blockNumber}. ` +
+      "Either fromBlock is too late, or the RPC left them out: use another provider",
+  );
+}
+
+export function changesSince(previous: Omit<Previous, "chain">, payout: Payout, files: Inputs): Changes {
   const earlier = JSON.parse(previous.result) as EarlierResult;
+  const dormant = dormancyChanges(previous.dormancy, files.dormancy);
   const pools = ["network", "builder"] as const;
   const toPost = (pool: PoolName) => {
     const tree = earlier.pools[pool].tree;
@@ -55,8 +75,10 @@ export function changesSince(previous: Previous, payout: Payout, files: Omit<Pre
     files: [
       ...configChanges(previous.config, files.config),
       ...payrollChanges(previous.payroll, files.payroll),
-      ...dormancyChanges(previous.dormancy, files.dormancy),
+      ...dormant.added.map((e) => `dormancy list, added: ${e}`),
+      ...dormant.removed.map((e) => `dormancy list, removed: ${e}`),
     ],
+    dormantDaysGone: dormant.removed,
     coveredThrough: Math.max(...earlier.periods.map((p) => p.period)),
     staffAccounts: (JSON.parse(previous.payroll) as PayrollFile).people.flatMap((p) =>
       p.accounts.map((a) => getAddress(a.account)),
@@ -136,7 +158,7 @@ function payrollChanges(before: string, now: string): string[] {
   return changes;
 }
 
-function dormancyChanges(before: string, now: string): string[] {
+function dormancyChanges(before: string, now: string): { added: string[]; removed: string[] } {
   const entries = (text: string) =>
     new Set(
       (JSON.parse(text) as { days: { nodeId: string; date: string }[] }).days.map(
@@ -145,10 +167,7 @@ function dormancyChanges(before: string, now: string): string[] {
     );
   const old = entries(before);
   const current = entries(now);
-  return [
-    ...[...current].filter((e) => !old.has(e)).map((e) => `dormancy list, added: ${e}`),
-    ...[...old].filter((e) => !current.has(e)).map((e) => `dormancy list, removed: ${e}`),
-  ];
+  return { added: [...current].filter((e) => !old.has(e)), removed: [...old].filter((e) => !current.has(e)) };
 }
 
 function union<K>(a: ReadonlyMap<K, unknown>, b: ReadonlyMap<K, unknown>): K[] {

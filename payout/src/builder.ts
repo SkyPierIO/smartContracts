@@ -28,6 +28,7 @@ export type BuilderPeriod = {
   people: PersonPay[];
   /** Client money that stays in the pool for the next period. */
   left: bigint;
+  topUpsUsed: bigint;
   /** Top-ups not spent, including `held`. */
   topUpsLeft: bigint;
 };
@@ -75,11 +76,13 @@ export function builderPeriod(
     regular: shortfall > 0n ? (due * available) / owed : due,
     bonus: totalWeight > 0n ? (pot * weight) / totalWeight : 0n,
   }));
-  if (shortfall > 0n) return { available, held, owed, shortfall, people, left: 0n, topUpsLeft: held };
+  if (shortfall > 0n) {
+    return { available, held, owed, shortfall, people, left: 0n, topUpsUsed: topUps - held, topUpsLeft: held };
+  }
   const paid = sum(people.map((p) => p.regular + p.bonus));
   const topUpsUsed = paid > fromClients ? paid - fromClients : 0n;
   const left = fromClients - (paid - topUpsUsed);
-  return { available, held, owed, shortfall, people, left, topUpsLeft: topUps - topUpsUsed };
+  return { available, held, owed, shortfall, people, left, topUpsUsed, topUpsLeft: topUps - topUpsUsed };
 }
 
 /** Base rate × 8 hours × level × days per period × calendar days covered ÷ 14. */

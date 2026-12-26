@@ -94,6 +94,13 @@ test("a typing mistake says which file it is in", () => {
   }
 });
 
+test("a field that appears twice is refused, because JSON would silently keep the last one", () => {
+  const twice = payrollText([{ account: ANA }]).replace('"startDate":', '"startDate":"2020-01-01","startDate" :');
+  assert.throws(payroll(twice), /^Error: payroll: a field appears twice/);
+  // Text that only looks like a field is fine.
+  assert.throws(payroll(JSON.stringify({ format: 'a": b', baseRates: [], people: [] })), /format must be skypier-payroll-1/);
+});
+
 test("dormancy list: ids and dates must be valid, and an entry appears once", () => {
   const entry = { nodeId: node(1), date: date(1, 5) };
   assert.equal(parseDormancy(dormancyText([entry])).size, 1);
@@ -103,10 +110,11 @@ test("dormancy list: ids and dates must be valid, and an entry appears once", ()
 
   const check = (day: string, now: number) => () =>
     checkDormancyDates(parseDormancy(dormancyText([{ ...entry, date: day }])), calendar, now);
-  assert.doesNotThrow(check(date(1, 1), at(1, 1)));
-  assert.doesNotThrow(check(date(2, 1), at(2, 1, 5)));
+  assert.doesNotThrow(check(date(1, 1), at(1, 2)));
+  assert.doesNotThrow(check(date(1, 14), at(2, 1, 0)));
   assert.throws(check(date(0, 14), at(2, 1)), /2027-01-03 is before period 1/);
-  assert.throws(check(date(2, 2), at(2, 1, 86_399)), /2027-01-19 hasn't started yet/);
+  // Whether a node missed every check of a day is known only once that day is over.
+  assert.throws(check(date(2, 1), at(2, 1, 86_399)), /2027-01-18 isn't over yet/);
 });
 
 const goodConfig = {

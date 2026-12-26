@@ -51,6 +51,9 @@ for (const type of ["voluntary", "for cause"]) {
     // 10,000 - 1,285.714285 - 1,440 = 7,274.285715.
     assert.deepEqual(builder(p, 1)[CAM], [USDC(1_440), 7_274_285_715n]);
     assert.deepEqual(builder(p, 2), { [CAM]: [USDC(1_440), USDC(560)] });
+    // Leaving on the last day of a period gives full pay, and still no bonus.
+    const last = run(1, [pay(1, 10_000)], { people: [{ account: ANA, departure: { date: date(1, 14), type } }, { account: CAM }] });
+    assert.deepEqual(builder(last, 1), { [ANA]: [USDC(1_440), 0n], [CAM]: [USDC(1_440), USDC(7_120)] });
   });
 }
 

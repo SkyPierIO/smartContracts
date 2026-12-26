@@ -48,6 +48,7 @@ export function readPrevious(folder: string): Previous {
     config: read("config.json"),
     payroll: read("payroll.json"),
     dormancy: read("dormancy.json"),
+    chain: read("chain.json"),
   };
 }
 

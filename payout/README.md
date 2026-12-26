@@ -31,12 +31,13 @@ python3 check/recalculate.py ../../private/period-3
 
 Then:
 
-1. Read `report.md`. "Read this before signing" lists shortfalls, needed top-ups, changed past amounts and anyone missing from the payroll file. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+   If the report says "Nothing from this run", the Safe must top up first.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
    - Use another folder name, such as `period-3-second`, and don't commit it. Otherwise git refuses to pull the first admin's `period-3` later.
    - If the roots differ, look at "Read up to finalized block" in both reports first: a top-up or a claim in between can change them. Both run again, at about the same time. If they still differ, post nothing and find out why.
-3. The Safe calls `setMerkleRoot` for each pool with the values in the report, both in one transaction. Before signing, the second admin compares what the Safe shows with their own report.
+3. The Safe calls `setMerkleRoot` for each pool with the values in the report, **both in one transaction**. If you want to cover a shortfall, top up first, run again, and then post both. Before signing, the second admin compares what the Safe shows with their own report.
 4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If money arrived between your run and the posting, it says "The previous folder was posted right" and gives new roots: post those too, or leave the difference to the next payout. If a value was copied wrong or a root is missing, it says that what is on-chain isn't what the folder says. Post that folder's values again.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
 6. Commit the posted folder to the private repo, and only that one. The next payout needs it.
@@ -60,13 +61,15 @@ If the correction lowers what anyone can claim, the script refuses it until `Pay
 3. If the report asks for a top-up, the Safe adds it. Wait again, then run the script again.
 4. The Safe posts the roots and unpauses, in that order, in one transaction.
 
-The script also refuses when it can't tell: a root is on-chain, but `--previous` is missing or holds another root.
+The script also refuses when it can't tell: a root is on-chain, but `--previous` is missing or holds another root. If the folder that was posted is lost, pausing is the only way on, and nobody can then check what changed.
 
 ## Claim your pay
 
 This is for the person who gets a claim file. The file is named after your wallet, and only that wallet can use it.
 
-1. Check that `transaction.to` is Skypier's PaymentPool address, from a place you already trust and not from the message the file came in. Never send a transaction to another address, and never give anyone your key.
+1. Check two things. Never send a transaction that fails either check, and never give anyone your key.
+   - `transaction.to` is Skypier's PaymentPool address, from a place you already trust and not from the message the file came in.
+   - `transaction.data` starts with `0x06a40d7a`. That is the contract's `claimMany`, which can only pay you. Another start is another call to the same contract, which could take USDC from you.
 2. Send the transaction from your wallet, with a little ETH on the same chain for gas. With [Foundry](https://getfoundry.sh), this asks for your key without showing it:
 
    ```bash
@@ -76,7 +79,7 @@ This is for the person who gets a claim file. The file is named after your walle
    A wallet that lets you enter transaction data works too: use the same two values and an amount of 0.
 3. `amount` arrives in USDC. It is less if you already claimed part of it.
 
-If it fails with `InvalidProof`, a newer payout has been posted: use your newest file. Nothing is lost, because each file covers everything you haven't claimed yet. `NothingToClaim` means you already have it all. `EnforcedPause` means that claims are paused: try again later.
+If it fails with `InvalidProof`, a newer payout has been posted: use your newest file, which covers everything you haven't claimed yet. If you didn't get a newer one, ask Skypier: a mistake may have been corrected, so that there is nothing left to claim. `NothingToClaim` means you already have it all. `EnforcedPause` means that claims are paused: try again later.
 
 **The file is private, the claim isn't.** Like every transaction, it shows your wallet and the amount to anyone.
 
@@ -95,16 +98,16 @@ Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds
 - `departure.type`: `voluntary`, `layoff` or `for cause`.
 - `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
 - **Never delete someone who has left.** Enter a departure date. Deleting them takes away their past pay and gives it to others.
-- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line to add, and says when it can be lowered.
+- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line, also when it must be lowered. If you forget it after a top-up, add it and run again before you pay anything more.
 - `level`: text with three decimals, `"1.000"` to `"6.999"`. `workClass`: `Full Time`, `Full Time Flex` or `Part Time`.
 
-**Dormancy list**: one entry per dormant day of a node, with the node id and the UTC date. Keep the entries of all past periods, because the script recalculates from period 1 every time.
+**Dormancy list**: one entry per dormant day of a node, with the node id and the UTC date. The day must be over. **Keep the entries of all past periods**, because the script recalculates from period 1 every time: a list with only this period's days would pay all earlier dormant days. The report warns if entries are gone.
 
 ## How it calculates
 
 It starts from period 1 on every run, so correcting a file also corrects past periods and the lifetime totals.
 
-1. Read all logs up to the last finalized block. Stop if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
+1. Read all logs up to the last finalized block. Stop if an event that the previous payout read is missing, if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
 2. Count each operator account's days. A day counts if, when it ends, the account has an operational node that wasn't dormant that day.
 3. Work out each period's Network Pool shares, then its Builder Pool regular pay and bonuses.
 4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover. If nobody has ever earned anything from a pool, there is no root to post. If a root was already posted by mistake, the script makes an empty one that replaces it, because the old one would keep paying.
@@ -125,13 +128,19 @@ All money is in whole base units (0.000001 USDC). There are four roundings, all 
 Where the spec leaves a detail open, the script does this:
 
 - **Several periods without a root:** a Builder Pool top-up goes to the oldest one first. This also happens when nobody could be paid in period 1. The report gives the amount that pays them all, and says which period each part is for. A top-up before period 1 counts for period 1.
+- **A period end that was typed wrong:** the contract accepts any time that isn't earlier than the last one or in the future. A root with an odd one closes the period that time falls in, or the last one that was over when it was posted.
 - **The base rate** in force applies to laid-off people too.
 - **Someone who comes back** after leaving needs a new entry with a new wallet, because a wallet belongs to one entry. If they were laid off, the old entry keeps paying until its 78 weeks end.
 
 ## Limits
 
 - **Testnet only.** It refuses every chain except Base Sepolia and a local one. For mainnet, the script must first check the Safe's signature on the files.
-- **An RPC can lose events without an error.** The script notices when the contracts still show the difference. They don't keep everything: a validation from before a node's last registration, and older roots, are gone. Losing one of those can change someone's pay. That is why the second admin must use another provider. In a period that was already paid, the report also shows it as a changed past amount.
+- **An RPC can lose events without an error.** The script notices when the contracts still show the difference, or when the previous payout read the event. What it can't notice, among events since the previous payout:
+  - what happened to a node before its last registration, and older roots: the contracts no longer hold them;
+  - a role that was taken and given back, or given and taken, if both events are lost;
+  - an operator whose events are all lost, or a node that came and went. The contracts have no list to compare with.
+
+  Losing one of those can change pay. Providers can drop a whole block range at once, so this is why **the second admin must use another provider**. The next run with a complete RPC shows it as a changed past amount.
 - **Reading gets slower as events add up.** Every block with an event costs one request, on every run: about 13 minutes for 10,000 blocks at 80 ms each. Anyone can add such events cheaply with `fundPool`. That can delay a payout, but not change or stop it. Solve this before mainnet.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
 - **A claim file gives a small hint about someone else.** Its proof can hold a hash of one other account's lifetime amount. Someone who knows that wallet can find the amount by trying numbers. Claims are public anyway, so this only matters for amounts not claimed yet.
@@ -141,6 +150,6 @@ Where the spec leaves a detail open, the script does this:
 
 ```bash
 npm run typecheck
-npm test              # hand-worked examples, input files, 60 random histories compared with the Python check, and 120 simulated operations
+npm test              # hand-worked examples, input files, random histories compared with the Python check, and 120 simulated operations
 (cd .. && forge build) && npm run test:chain   # two periods and a correction against the real contracts on a local chain, a correction that needs a pause, and an RPC that loses events
 ```

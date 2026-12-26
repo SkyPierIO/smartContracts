@@ -163,7 +163,10 @@ def day_number(text):
 
 def applies(history, period):
     """The entry that applies in a period: the last one that started in or before it."""
-    return history[bisect_right([entry["fromPeriod"] for entry in history], period) - 1]
+    started = bisect_right([entry["fromPeriod"] for entry in history], period)
+    if started == 0:
+        sys.exit(f"nothing applies in period {period}: {history}")
+    return history[started - 1]
 
 
 def builder_pay(client_money, top_ups, payroll, first_day, period):
@@ -208,9 +211,11 @@ def period_of(time, first_day):
 def incomes(pool_logs, first_day, periods):
     """([network income], [builder income], [builder top-ups]) per period."""
     network, builder, top_ups = ([0] * (periods + 1) for _ in range(3))
+    # A root covers every period that began before its period end and was over when it was posted.
+    start = lambda period: (first_day + (period - 1) * 14) * DAY
     builder_roots = [
-        (i, period_of(words[2], first_day) - 1)
-        for i, (name, _, topics, words) in enumerate(pool_logs)
+        (i, sum(start(p) < words[2] and start(p + 1) <= time for p in range(1, periods + 2)))
+        for i, (name, time, topics, words) in enumerate(pool_logs)
         if name == "MerkleRootSet" and int(topics[0], 16) == POOLS["builder"]
     ]
     for i, (name, time, topics, words) in enumerate(pool_logs):
@@ -312,6 +317,7 @@ def recalculate(folder):
         people, shortfall = builder_pay(client_money, reserve - held, payroll, first_day, period)
         compare.same(f"period {period}, Builder Pool available", int(script["builder"]["available"]), available)
         compare.same(f"period {period}, held for overpaid accounts", int(script["builder"]["held"]), held)
+        compare.same(f"period {period}, regular pay owed", int(script["builder"]["owed"]), sum(p[0] for p in people.values()))
         compare.same(f"period {period}, Builder Pool shortfall", int(script["builder"]["shortfall"]), shortfall)
         compare.same(
             f"period {period}, Builder Pool pay",
@@ -320,10 +326,11 @@ def recalculate(folder):
         )
         # Pay comes out of client money first; only what that can't cover comes out of the top-ups.
         after = client_money - sum(regular + bonus for _, regular, bonus in people.values())
-        client_money, reserve = max(0, after), reserve + min(0, after)
+        before, client_money, reserve = reserve, max(0, after), reserve + min(0, after)
         # What rounding leaves of a shortfall stays in the pool and pays nobody.
         if shortfall > 0:
             client_money, reserve = 0, held
+        compare.same(f"period {period}, top-ups used", int(script["builder"]["topUpsUsed"]), before - reserve)
         compare.same(f"period {period}, client money left", int(script["builder"]["left"]), client_money)
         compare.same(f"period {period}, top-ups left", int(script["builder"]["topUpsLeft"]), reserve)
 
@@ -395,10 +402,15 @@ def check_pool(compare, pool, script, earned, received_and_claimed, period_end, 
     total = sum(totals.values())
     compare.same(f"{pool}: received", int(script["received"]), received)
     compare.same(f"{pool}: top-up needed", int(script["topUpNeeded"]), max(0, total - received))
+    compare.same(f"{pool}: claimed", int(script["claimed"]), sum(claimed.values()))
+    compare.same(f"{pool}: total of all accounts", int(script["total"]), total)
     compare.same(
-        f"{pool}: still to recover",
-        {a["account"].lower(): int(a["toRecover"]) for a in script["accounts"]},
-        {a: amount - earned.get(a, 0) for a, amount in totals.items()},
+        f"{pool}: earned, claimed, lifetime total and still to recover",
+        {
+            a["account"].lower(): tuple(int(a[k]) for k in ("earned", "claimed", "cumulative", "toRecover"))
+            for a in script["accounts"]
+        },
+        {a: (earned.get(a, 0), claimed.get(a, 0), amount, amount - earned.get(a, 0)) for a, amount in totals.items()},
     )
     tree = script.get("tree")
     if not totals and replaces_root:

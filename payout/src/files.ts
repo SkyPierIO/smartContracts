@@ -119,7 +119,7 @@ export function parseDormancy(text: string): Dormancy {
 export function checkDormancyDates(dormancy: Dormancy, calendar: Calendar, now: number): void {
   for (const day of dormancy.keys()) {
     if (day < calendar.firstDay) throw new Error(`dormancy list: ${formatDay(day)} is before period 1`);
-    if (day * DAY_SECONDS > now) throw new Error(`dormancy list: ${formatDay(day)} hasn't started yet at the last finalized block`);
+    if ((day + 1) * DAY_SECONDS > now) throw new Error(`dormancy list: ${formatDay(day)} isn't over yet at the last finalized block`);
   }
 }
 
@@ -219,11 +219,22 @@ function checksummed(value: unknown, at: string): Address {
 /** Three files are edited by hand, so a typing mistake must say which one it is in. */
 function json(text: string, file: string): unknown {
   if (text.startsWith("\uFEFF")) throw new Error(`${file}: the file starts with a byte order mark. Save it as plain UTF-8`);
+  let value: unknown;
   try {
-    return JSON.parse(text);
+    value = JSON.parse(text);
   } catch (error) {
     throw new Error(`${file}: this is not valid JSON. ${(error as Error).message}`);
   }
+  // JSON allows a field twice and keeps the last one, which could hide a mistake. Text followed by a colon is a field.
+  const written = [...text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)].filter(([, colon]) => colon !== undefined).length;
+  if (written !== countFields(value)) throw new Error(`${file}: a field appears twice in the same place`);
+  return value;
+}
+
+function countFields(value: unknown): number {
+  if (typeof value !== "object" || value === null) return 0;
+  const own = Array.isArray(value) ? 0 : Object.keys(value).length;
+  return Object.values(value).reduce((total: number, v) => total + countFields(v), own);
 }
 
 function object(value: unknown, at: string, required: string[], optional: string[] = []): Record<string, unknown> {

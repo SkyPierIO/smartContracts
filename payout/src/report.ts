@@ -9,7 +9,7 @@ import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
 import type { Config } from "./files.ts";
 import { loweredList } from "./pause.ts";
-import type { BuilderTopUp, Payout, PeriodResult } from "./payout.ts";
+import type { BuilderTopUp, Payout, PeriodResult, TopUp } from "./payout.ts";
 import type { Changes } from "./previous.ts";
 import type { PoolTree } from "./tree.ts";
 
@@ -70,7 +70,7 @@ export function writeReport(input: ReportInput): string {
   ].join("\n\n") + "\n";
 }
 
-export function warnings({ period, calendar, payout, posted, paused, pauseFirst, topUp, staffAccounts, changes }: ReportInput): string[] {
+export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, staffAccounts, changes }: ReportInput): string[] {
   const found: string[] = [];
   const before = [
     ...payout.pools.builder.accounts.filter((a) => a.claimed > 0n).map((a) => a.account),
@@ -83,6 +83,14 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
         "erases their past pay and gives it to others. If they left, put them back with a departure date. If they have a new wallet, " +
         "keep the old one and add the new one with the period it starts in. Go on only if they should never have been " +
         "in the file.",
+    );
+  }
+  if (changes !== undefined && changes.dormantDaysGone.length > 0) {
+    const [firstDay] = changes.dormantDaysGone.toSorted();
+    found.push(
+      `**Stop:** ${changes.dormantDaysGone.length} dormant day(s) of the previous dormancy list are gone, the earliest: ` +
+        `${firstDay}. Those days would now be paid. The list must keep every past day, not only this period's. Go on only ` +
+        "if each one was a mistake. They are listed below.",
     );
   }
   if (pauseFirst !== undefined) {
@@ -98,44 +106,16 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
   const current = payout.periods.at(-1);
   if (current !== undefined && current.builder.shortfall > 0n) {
     const { shortfall, owed, available } = current.builder;
-    const closed = posted.builder !== undefined && posted.builder.periodEnd >= calendar.endTime(period);
     found.push(
       `Builder Pool shortfall: ${usdc(shortfall)} USDC. Regular pay owed is ${usdc(owed)}, the pool holds ` +
         `${usdc(available)}. As calculated here, everyone gets the same percentage and there are no bonuses.` +
-        (closed
+        (topUp.regularPay === undefined
           ? " This period's first root is already posted, so a top-up now counts for the period it arrives in and " +
             "doesn't change this."
           : ""),
     );
   }
-  if (topUp.overpaid !== undefined) {
-    const { amount, hold } = topUp.overpaid;
-    found.push(
-      "Builder Pool: the contract will refuse this root until the Safe adds money for accounts that have claimed more " +
-        "than they earned. First check that the overpaid accounts below are right. Then " +
-        `${addMoney("builder", amount)}, and end \`heldForOverpaid\` in the payroll file with ` +
-        `\`{ "fromPeriod": ${hold.fromPeriod}, "usdc": "${usdc(hold.amount).replaceAll(",", "")}" }\`, in place of ` +
-        "any entry for that period or later. Without that line, the money goes to regular pay first. Run the script " +
-        "again once the payment is in a finalized block.",
-    );
-  }
-  if (topUp.regularPay.length > 0) {
-    const amount = sum(topUp.regularPay.map((r) => r.amount));
-    const parts = topUp.regularPay.map((r) => `${usdc(r.amount)} for period ${r.period}`).join(", ");
-    found.push(
-      `To pay regular pay in full, the Safe can${topUp.overpaid === undefined ? "" : " also"} add ${usdc(amount)} USDC ` +
-        `(${parts}): ${addMoney("builder", amount)} before you post the root. Run the script ` +
-        "again once the payment is in a finalized block.",
-    );
-  }
-  const toRecover = sum(payout.pools.builder.accounts.map((a) => a.toRecover));
-  if (current !== undefined && topUp.overpaid === undefined && current.builder.held > toRecover) {
-    found.push(
-      `Builder Pool: ${usdc(current.builder.held)} USDC is held for overpaid accounts, but only ${usdc(toRecover)} is ` +
-        "still to be recovered. To free the rest for regular pay, add an entry with the lower amount to " +
-        `\`heldForOverpaid\`, from period ${period + 1}.`,
-    );
-  }
+  found.push(...builderMoney(topUp, payout));
   for (const name of POOL_NAMES) {
     const pool = payout.pools[name];
     const root = posted[name];
@@ -164,7 +144,9 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
   if (changes === undefined) {
     found.push(
       posted.network !== undefined || posted.builder !== undefined
-        ? "A root is already on-chain but no previous payout folder was given, so changes can't be listed."
+        ? "**Stop:** a root is already on-chain but no previous payout folder was given. So this report can't show that " +
+            "someone is missing from the payroll file, that a file changed or that an amount goes down. Give the folder " +
+            "that was posted last. Go on only if it is lost, and keep PaymentPool paused until these roots are posted."
         : "No previous payout folder was given, which is right only for the very first run. If there was an earlier run, " +
             "give its folder, also if nothing was posted. Without it, this report can't show that someone is missing " +
             "from the payroll file or that a file changed.",
@@ -194,6 +176,53 @@ export function warnings({ period, calendar, payout, posted, paused, pauseFirst,
   return found;
 }
 
+/** What to do about overpaid accounts and unpaid regular pay in the Builder Pool. */
+function builderMoney({ overpaid: cover, regularPay }: BuilderTopUp, payout: Payout): string[] {
+  const found: string[] = [];
+  const line = ({ hold }: TopUp) =>
+    hold &&
+    `end \`heldForOverpaid\` in the payroll file with \`{ "fromPeriod": ${hold.fromPeriod}, "usdc": ` +
+      `"${usdc(hold.amount).replaceAll(",", "")}" }\`, in place of any entry for that period or later`;
+  const again = "Run the script again once the payment is in a finalized block.";
+  if (cover !== undefined && cover.amount > 0n) {
+    found.push(
+      (payout.pools.builder.topUpNeeded > 0n
+        ? "Builder Pool: the contract will refuse this root until the Safe adds money for accounts that have claimed more " +
+          "than they earned. "
+        : "Builder Pool: accounts have claimed more than they earned. Client money covers that for now, so the contract " +
+          "accepts this root, but the next payout spends that money. The Safe can add it now or then. ") +
+        `First check that the overpaid accounts below are right. Then ${addMoney("builder", cover.amount)}` +
+        (cover.hold === undefined
+          ? `. ${again}`
+          : `, and ${line(cover)}. Without that line, the money goes to regular pay first. If the Safe has added this money ` +
+            `already, only the line is missing: add it and run the script again before paying more. ${again}`),
+    );
+  } else if (cover !== undefined) {
+    found.push(
+      `Builder Pool: ${usdc(cover.hold?.amount ?? 0n)} USDC is still to be recovered from overpaid accounts, but the payroll ` +
+        "file holds another amount. If it holds less, regular pay spends the money and the Safe has to add it again. If it " +
+        `holds more, regular pay goes without. To correct that, ${line(cover)}. Then run the script again.`,
+    );
+  }
+  if (regularPay !== undefined) {
+    const { amount, hold, parts } = regularPay;
+    const sums = parts.map((p) => `${usdc(p.amount)} for period ${p.period}`);
+    const rest = amount - sum(parts.map((p) => p.amount));
+    if (rest > 0n) sums.push(`${usdc(rest)} for overpaid accounts`);
+    const steps = [
+      ...(amount > 0n ? [`${addMoney("builder", amount)} before you post the root`] : []),
+      ...(hold === undefined ? [] : [line(regularPay)]),
+    ].join(", and ");
+    found.push(
+      (amount > 0n
+        ? `To pay regular pay in full, the Safe can add ${usdc(amount)} USDC (${sums.join(", ")}): ${steps}. ${again}`
+        : `To pay regular pay in full, the pool has enough top-ups: ${steps}. Then run the script again.`) +
+        (cover === undefined ? "" : " **Do this instead of the step above, not as well:** it covers the overpaid accounts too."),
+    );
+  }
+  return found;
+}
+
 /** What the Safe does to add money, in the order it must do it. */
 function addMoney(name: PoolName, amount: bigint): string {
   return (
@@ -202,7 +231,11 @@ function addMoney(name: PoolName, amount: bigint): string {
   );
 }
 
-function toPostAndAfter({ period, payout, posted, changes, claimFiles }: ReportInput): string[] {
+function toPostAndAfter({ period, payout, posted, paused, changes, claimFiles }: ReportInput): string[] {
+  if (POOL_NAMES.some((name) => payout.pools[name].topUpNeeded > 0n)) {
+    // Posting the other pool's root alone would leave no previous folder that matches both.
+    return ["**Nothing from this run.** The Safe must top up first, see above. Then run the script again: the roots can change."];
+  }
   const done = POOL_NAMES.filter((name) => isPosted(payout.pools[name].tree, posted[name]));
   const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
   const pools = POOL_NAMES.map((name) =>
@@ -214,25 +247,31 @@ function toPostAndAfter({ period, payout, posted, changes, claimFiles }: ReportI
   if (done.length === trees.length) {
     return [
       ...pools,
-      "Everything was posted right. Now send each person their own file from `claims/` in the folder that was posted, " +
-        "privately. Never send anyone `result.json`, this report or someone else's file.",
+      `Everything was posted right. ${paused ? "Once PaymentPool is unpaused," : "Now"} send each person their own file from ` +
+        "`claims/` in the folder that was posted, privately. Never send anyone `result.json`, this report or someone " +
+        "else's file.",
     ];
   }
-  // Money or a corrected file can arrive after the run whose roots were posted. That posting is still right.
-  const previousIsRight =
+  // Money can arrive after the run whose roots were posted. That posting is still right. A changed file is a correction.
+  const onlyMoneyArrived =
     changes !== undefined &&
+    changes.files.length === 0 &&
+    changes.lowered.length === 0 &&
     changes.coveredThrough >= period &&
     POOL_NAMES.some((name) => posted[name] !== undefined) &&
     POOL_NAMES.every((name) => sameRoot(changes.toPost[name], posted[name]));
   return [
-    ...(previousIsRight
+    ...(onlyMoneyArrived
       ? [
           "**The previous folder was posted right**, so its claim files can be sent. Since then, amounts have changed: " +
-            'see "Changes since the previous payout". The roots below are new.' +
-            (changes.lowered.length > 0 ? "" : " You can post them now, or leave it: the next payout adds the difference."),
+            'see "Changes since the previous payout". The roots below are new. You can post them now, or leave it: the next ' +
+            "payout adds the difference.",
         ]
       : []),
     ...pools,
+    ...(paused
+      ? ["**Then `unpause`**, last in the same Safe transaction, if PaymentPool was paused only for this payout. Nobody can claim before that."]
+      : []),
     "## After posting",
     list([
       "Once it is in a finalized block, run the script again into a new folder, with this one as `--previous`, to check " +
@@ -257,7 +296,7 @@ function sameRoot(expected: PostedRoot | undefined, root: PostedRoot | undefined
 }
 
 function toPost(name: PoolName, payout: Payout): string {
-  const { tree, topUpNeeded } = payout.pools[name];
+  const { tree } = payout.pools[name];
   if (tree === undefined) {
     return `**${TITLES[name]}: post nothing.** Nobody has earned anything from this pool yet.`;
   }
@@ -266,7 +305,7 @@ function toPost(name: PoolName, payout: Payout): string {
     ...(replaces
       ? [`${TITLES[name]}: nobody has earned anything now. This root replaces the one on-chain, which still lets people claim.`]
       : []),
-    `**${TITLES[name]}**${topUpNeeded > 0n ? ": top up first, see above" : ""}: \`setMerkleRoot\` with`,
+    `**${TITLES[name]}**: \`setMerkleRoot\` with`,
     table(
       ["Argument", "Value"],
       [

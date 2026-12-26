@@ -294,8 +294,9 @@ test("the command stops when it can't trust what it reads", async () => {
     ["x", /there is no PaymentPool at/, 2, [], { paymentPool: vpn, skypierVPN: pool }],
     ["x", /there is no SkypierVPN at/, 2, [], { skypierVPN: ana }],
     ["x", /no events of paymentPool since block/, 2, third, { fromBlock: latest + 1 }],
-    // Starting after the first payment misses events, and the contract's own numbers show it.
-    ["x", /fromBlock is too late/, 2, third, { fromBlock: latest - 25 }],
+    // Starting after the first payment misses events that the previous payout read. Without that folder, they show too.
+    ["x", /events that the previous payout read are missing.*\. Either fromBlock is too late/, 2, third, { fromBlock: latest - 25 }],
+    ["x", /fromBlock is too late/, 2, [], { fromBlock: latest - 25 }],
   ];
   for (const [name, problem, period, flags, config] of stops) {
     const { status, stderr } = payout(name, period, files, flags, config);
@@ -409,10 +410,13 @@ test("a correction that lowers an amount is refused until PaymentPool is paused"
     ["no-folder", [], /no `--previous` folder was given/],
     ["other-folder", ["--previous", join(folder, "third")], /isn't the one in the `--previous` folder/],
   ] as const) {
-    const run = payout(name, 3, files, [...flags]);
+    const run = payout(name, 3, fixed, [...flags]);
     assert.equal(run.status, 1, name);
     assert.match(readFileSync(join(run.out, "report.md"), "utf8"), reason);
   }
+
+  // If the roots on-chain are this run's own, nothing changes, so there is nothing to refuse.
+  assert.match(goodPayout("same", 3, files, ["--previous", join(folder, "third")]).report, /Everything was posted right/);
 
   // A pause that isn't final yet doesn't count. Once it is, the same correction is accepted.
   await send(safe, poolContract(), "pause", []);
@@ -477,7 +481,7 @@ test("a correction leaves nobody with anything: an empty root ends the claims un
   assert.doesNotMatch(after.report, /logBlockRange/);
 
   const future = { ...files, dormancy: dormancyText([{ nodeId, date: date(7, 2) }]) };
-  assert.match(payout("future", 1, future, [], config).stderr, /hasn't started yet at the last finalized block/);
+  assert.match(payout("future", 1, future, [], config).stderr, /isn't over yet at the last finalized block/);
 
   // A period end typed 20 minutes too late.
   const { tree } = right.result.pools.network;
