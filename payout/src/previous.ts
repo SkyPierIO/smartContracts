@@ -2,9 +2,12 @@
 import { getAddress } from "viem";
 import type { Address, Hex } from "viem";
 
+import type { Calendar } from "./calendar.ts";
 import type { ChainData, PostedRoot } from "./chain.ts";
-import type { PoolName } from "./events.ts";
+import { lastRoot } from "./chain.ts";
+import type { PayoutEvent, PoolName } from "./events.ts";
 import type { Payout } from "./payout.ts";
+import { closedThrough } from "./payout.ts";
 
 /** A payout folder's files, as text. */
 export type Previous = Inputs & { result: string; chain: string };
@@ -49,17 +52,37 @@ export type Changes = {
 /**
  * Finalized events never go away. One that the previous payout read and this one didn't is missing now, and the contracts
  * can't always show that: a role taken and given back, or a node that came and went, leaves nothing to compare with.
+ * A provider that is behind may not know the latest claims and top-ups yet, so an older block is refused too.
  */
 export function checkNoneLost(previous: Pick<Previous, "chain">, now: ChainData): void {
+  const before = JSON.parse(previous.chain) as ChainData;
+  if (now.block.number < before.block.number) {
+    throw new Error(
+      `the RPC's last finalized block is ${now.block.number}, but the previous payout read up to ${before.block.number}. ` +
+        "It is behind: try again later, or use another provider",
+    );
+  }
   const id = ({ address, blockNumber, logIndex, topics, data }: ChainData["logs"][number]) =>
     JSON.stringify([address, blockNumber, logIndex, topics, data]).toLowerCase();
   const read = new Set(now.logs.map(id));
-  const lost = (JSON.parse(previous.chain) as ChainData).logs.filter((l) => l.blockNumber <= now.block.number && !read.has(id(l)));
+  const lost = before.logs.filter((l) => !read.has(id(l)));
   if (lost.length === 0) return;
   throw new Error(
     `${lost.length} events that the previous payout read are missing, the first from block ${lost[0]?.blockNumber}. ` +
       "Either fromBlock is too late, or the RPC left them out: use another provider",
   );
+}
+
+/**
+ * The last period each pool has paid. The previous folder says it exactly if its root is the one on-chain. Otherwise the
+ * period end does, which someone typed by hand.
+ */
+export function paidThrough(events: PayoutEvent[], calendar: Calendar, changes: Changes | undefined): Record<PoolName, number> {
+  const last = (pool: PoolName) =>
+    changes !== undefined && changes.toPost[pool]?.root === lastRoot(events, pool)?.root
+      ? changes.coveredThrough
+      : closedThrough(events, calendar, pool);
+  return { network: last("network"), builder: last("builder") };
 }
 
 export function changesSince(previous: Omit<Previous, "chain">, payout: Payout, files: Inputs): Changes {

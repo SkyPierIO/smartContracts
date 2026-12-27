@@ -63,13 +63,12 @@ export async function readChain(
   const found = [];
   for (let from = config.fromBlock; from <= block.number; from += config.logBlockRange) {
     const to = Math.min(from + config.logBlockRange - 1, block.number);
-    found.push(
-      ...(await client.getLogs({
-        address: [config.paymentPool, config.skypierVPN],
-        fromBlock: BigInt(from),
-        toBlock: BigInt(to),
-      })),
-    );
+    const logs = await client.getLogs({
+      address: [config.paymentPool, config.skypierVPN],
+      fromBlock: BigInt(from),
+      toBlock: BigInt(to),
+    });
+    for (const log of logs) found.push(log); // push(...logs) fails when one answer holds more than about 120,000.
   }
 
   checkSetup(found, config);
@@ -157,6 +156,8 @@ export async function checkAgainstContracts(
     same(`${name} pool: total of the root`, posted?.total ?? 0n, rootTotal);
     same(`${name} pool: last period end`, posted?.periodEnd ?? 0, lastPeriodEnd);
     for (const { account, claimed: expected } of pools[name].accounts) {
+      // Who claimed is public. Asking for anyone else would tell the RPC provider who is on the payroll.
+      if (expected === 0n) continue;
       const actual = await client.readContract({ ...poolView, functionName: "claimedOf", args: [pool, account] });
       same(`${name} pool: claimed by ${account}`, expected, actual);
     }
@@ -184,6 +185,14 @@ export async function checkAgainstContracts(
       same(`node ${nodeId}: ${step}`, node[step], actual[step]);
     }
   }
+}
+
+/** Takes the parts of the RPC address that can be a key out of a text. */
+export function hideKey(text: string, rpcUrl: string): string {
+  if (!URL.canParse(rpcUrl)) return text;
+  const { href, username, password, pathname, searchParams } = new URL(rpcUrl);
+  const parts = [rpcUrl, href, username, password, ...pathname.split("/"), ...searchParams.values()];
+  return parts.filter((p) => p.length >= 8).reduce((hidden, part) => hidden.replaceAll(part, "[hidden]"), text);
 }
 
 /** Whether payments and claims were stopped at `block`. */

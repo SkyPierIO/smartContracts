@@ -244,12 +244,41 @@ export function checkHolds(payroll: Payroll, posted: Payroll | undefined, closed
   }
 }
 
-/** The last period the Builder Pool has a root for, or 0. */
-export function closedThrough(events: PayoutEvent[], calendar: Calendar): number {
+/** The last period a pool has a root for, or 0. */
+export function closedThrough(events: PayoutEvent[], calendar: Calendar, pool: PoolName = "builder"): number {
   return events.reduce(
-    (last, e) => (e.name === "rootPosted" && e.pool === "builder" ? Math.max(last, coveredBy(e, calendar)) : last),
+    (last, e) => (e.name === "rootPosted" && e.pool === pool ? Math.max(last, coveredBy(e, calendar)) : last),
     0,
   );
+}
+
+export type Overpaid = {
+  pool: PoolName;
+  account: Address;
+  claimed: bigint;
+  /** Earned in the periods that were paid already. */
+  earned: bigint;
+  /** What this payout takes out of the account's pay. With `toRecover`, all that it has claimed too much. */
+  taken: bigint;
+  toRecover: bigint;
+};
+
+/**
+ * Everyone who has claimed more than they earned in the periods that were paid already. What is left to recover after this
+ * payout doesn't show that: the pay for the new period can cover the excess in one go.
+ */
+export function overpaidAccounts({ periods, pools }: Payout, paidThrough: Record<PoolName, number>): Overpaid[] {
+  const pay = {
+    network: ({ network }: PeriodResult) => network.accounts.map((a) => ({ account: a.account, amount: a.share })),
+    builder: ({ builder }: PeriodResult) => builder.people.map((p) => ({ account: p.account, amount: p.regular + p.bonus })),
+  };
+  return (["network", "builder"] as const).flatMap((pool) => {
+    const paid = periods.slice(0, paidThrough[pool]).flatMap(pay[pool]);
+    return pools[pool].accounts.flatMap(({ account, claimed, toRecover }) => {
+      const earned = sum(paid.filter((p) => p.account === account).map((p) => p.amount));
+      return claimed > earned ? [{ pool, account, claimed, earned, taken: claimed - earned - toRecover, toRecover }] : [];
+    });
+  });
 }
 
 /**

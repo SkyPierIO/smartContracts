@@ -13,7 +13,7 @@ import { BaseError, createPublicClient, http } from "viem";
 
 import { Calendar, formatTime } from "./calendar.ts";
 import type { PostedRoot } from "./chain.ts";
-import { checkAgainstContracts, isPaused, lastRoot, readChain } from "./chain.ts";
+import { checkAgainstContracts, hideKey, isPaused, lastRoot, readChain } from "./chain.ts";
 import { claimFiles } from "./claims.ts";
 import type { PoolName } from "./events.ts";
 import { decodeLogs } from "./events.ts";
@@ -21,8 +21,8 @@ import type { Config } from "./files.ts";
 import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "./files.ts";
 import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
-import { builderTopUp, checkHolds, closedThrough, computePayout } from "./payout.ts";
-import { changesSince, checkNoneLost } from "./previous.ts";
+import { builderTopUp, checkHolds, closedThrough, computePayout, overpaidAccounts } from "./payout.ts";
+import { changesSince, checkNoneLost, paidThrough } from "./previous.ts";
 import { notYet, usdc, writeReport } from "./report.ts";
 
 async function main(): Promise<void> {
@@ -92,6 +92,7 @@ async function main(): Promise<void> {
     paused,
     pauseFirst,
     topUp,
+    overpaid: overpaidAccounts(payout, paidThrough(events, calendar, changes)),
     people: payroll.people,
     changes,
   });
@@ -160,9 +161,9 @@ function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-/** An RPC error's full message shows the RPC address, which often holds a private key. */
+/** An RPC error's full message shows the RPC address, which often holds a private key. The provider's own words can too. */
 function describe(error: unknown): string {
-  if (error instanceof BaseError) return `${error.shortMessage} ${error.details ?? ""}`.trim();
+  if (error instanceof BaseError) return hideKey(`${error.shortMessage} ${error.details ?? ""}`.trim(), process.env.RPC_URL ?? "");
   return error instanceof Error ? error.message : String(error);
 }
 

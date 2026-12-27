@@ -4,12 +4,14 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { Address, PublicClient } from "viem";
+import { encodeEventTopics, parseAbi, toHex } from "viem";
 
 import { Calendar } from "../src/calendar.ts";
-import { readChain } from "../src/chain.ts";
+import { checkAgainstContracts, hideKey, readChain } from "../src/chain.ts";
 import { decodeLogs } from "../src/events.ts";
+import { computePayout } from "../src/payout.ts";
 import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "../src/files.ts";
-import { ANA, BEN, at, calendar, date, dormancyText, node, payrollText } from "./helpers.ts";
+import { ANA, BEN, CAM, USDC, activeFrom, at, calendar, claimed, date, dormancyText, node, payment, payrollText, posted } from "./helpers.ts";
 
 const payroll = (text: string) => () => parsePayroll(text, calendar);
 const term = (fromPeriod: number) => ({ fromPeriod, level: "1.000", workClass: "Full Time" });
@@ -106,6 +108,7 @@ test("a field that appears twice is refused, because JSON would silently keep th
 test("dormancy list: ids and dates must be valid, and an entry appears once", () => {
   const entry = { nodeId: node(1), date: date(1, 5) };
   assert.equal(parseDormancy(dormancyText([entry])).size, 1);
+  assert.throws(() => parseDormancy(dormancyText([entry]).replace("dormancy-1", "dormancy-2")), /format must be skypier-dormancy-1/);
   assert.throws(() => parseDormancy(dormancyText([entry, entry])), /repeats/);
   assert.throws(() => parseDormancy(dormancyText([{ ...entry, nodeId: "0x12" }])), /32-byte/);
   assert.throws(() => parseDormancy(dormancyText([{ ...entry, date: "2027-1-8" }])), /not a date/);
@@ -132,6 +135,7 @@ test("config: every setting is required and checked", () => {
   assert.doesNotThrow(() => parseConfig(JSON.stringify(goodConfig)));
   assert.throws(() => parseConfig(JSON.stringify({ ...goodConfig, fromBlock: undefined })), /fromBlock is missing/);
   assert.throws(() => parseConfig(JSON.stringify({ ...goodConfig, logBlockRange: 0 })), /logBlockRange must be/);
+  assert.throws(() => parseConfig(JSON.stringify({ ...goodConfig, fromBlock: 1.5 })), /fromBlock must be a whole number/);
 });
 
 test("the same log twice stops the script", () => {
@@ -143,6 +147,74 @@ test("mainnet, and an RPC for another chain than the config's, are refused befor
   const client = (chainId: number) => ({ getChainId: async () => chainId }) as PublicClient;
   await assert.rejects(readChain(client(8453), { ...goodConfig, chainId: 8453 }, 0), /8453 is refused/);
   await assert.rejects(readChain(client(1), goodConfig, 0), /serves chain 1, the config says 84532/);
+});
+
+test("one RPC answer can hold very many events", async () => {
+  const [initialized] = encodeEventTopics({ abi: parseAbi(["event Initialized(uint64 version)"]) });
+  const log = (address: Address, logIndex: number) => ({ address, blockNumber: 1n, logIndex, topics: [initialized], data: toHex(1, { size: 32 }) });
+  const logs = [log(BEN, 0), ...Array.from({ length: 150_000 }, (_, i) => log(ANA, i + 1))];
+  const client = {
+    getChainId: async () => goodConfig.chainId,
+    getBlock: async () => ({ number: 1n, hash: node(1), timestamp: 100n }),
+    getLogs: async () => logs,
+    readContract: async () => undefined,
+  } as unknown as PublicClient;
+  assert.equal((await readChain(client, { ...goodConfig, fromBlock: 1, logBlockRange: 10 }, 0)).logs.length, 150_001);
+});
+
+test("every answer of the contracts is compared, and the RPC isn't told who is on the payroll", async () => {
+  // ANA runs a node and has claimed 3 of the 10 in the Network Pool. BEN is on staff and has claimed 5. CAM hasn't claimed.
+  const root = { ...posted(at(2, 1), "builder", 1, USDC(20)), root: node(7) } as ReturnType<typeof posted>;
+  const claims = [claimed(at(2, 2), "network", ANA, USDC(3)), claimed(at(2, 2), "builder", BEN, USDC(5))];
+  const events = [...activeFrom(at(1, 1), ANA, node(1)), payment(at(1, 2), USDC(10), USDC(3_000)), root, ...claims];
+  const staff = parsePayroll(payrollText([{ account: BEN }, { account: CAM }]), calendar);
+  const { pools } = computePayout(events, staff, parseDormancy(dormancyText([])), calendar, 1);
+  const step = at(1, 1);
+  const answers: Record<string, unknown> = {
+    "poolLedger 0": [node(0), USDC(10), USDC(3), 0n, 0],
+    "poolLedger 1": [node(7), USDC(3_000), USDC(5), USDC(20), calendar.endTime(1)],
+    [`claimedOf 0,${ANA}`]: USDC(3),
+    [`claimedOf 1,${BEN}`]: USDC(5),
+    [`validatedNodeCount ${ANA}`]: 1n,
+    [`hasRole ${ANA}`]: true,
+    [`nodeOf ${node(1)}`]: { status: 2, registeredAt: step, validatedAt: step, deactivatedAt: 0 },
+  };
+  const check = async (changed: Record<string, unknown> = {}) => {
+    const asked: string[] = [];
+    const readContract = async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
+      const question = `${functionName} ${functionName === "hasRole" ? args[1] : args}`;
+      asked.push(question);
+      return { ...answers, ...changed }[question];
+    };
+    await checkAgainstContracts({ readContract } as unknown as PublicClient, goodConfig as Parameters<typeof checkAgainstContracts>[1], 1, events, pools);
+    return asked;
+  };
+  assert.ok(pools.builder.accounts.some((a) => a.account === CAM));
+  assert.deepEqual((await check()).toSorted(), Object.keys(answers).toSorted());
+
+  const ledger = answers["poolLedger 1"] as unknown[];
+  const problems = [/builder pool: root: /, /builder pool: received/, /builder pool: claimed: /, /builder pool: total of the root/, /builder pool: last period end/];
+  for (const [i, problem] of problems.entries()) {
+    await assert.rejects(check({ "poolLedger 1": ledger.with(i, i === 0 ? node(8) : i === 4 ? 1 : 1n) }), problem);
+  }
+  await assert.rejects(check({ [`claimedOf 1,${BEN}`]: USDC(4) }), new RegExp(`builder pool: claimed by ${BEN}`));
+  await assert.rejects(check({ [`validatedNodeCount ${ANA}`]: 2n }), /validated nodes of/);
+  await assert.rejects(check({ [`hasRole ${ANA}`]: false }), /is approved/);
+  const right = answers[`nodeOf ${node(1)}`] as Record<string, number>;
+  for (const field of ["status", "registeredAt", "validatedAt", "deactivatedAt"]) {
+    await assert.rejects(check({ [`nodeOf ${node(1)}`]: { ...right, [field]: 3 } }), new RegExp(`node ${node(1)}: ${field}`));
+  }
+});
+
+test("a key in the RPC address is hidden in the provider's own words", () => {
+  const says = "Forbidden: KEY12345678 is not allowed on /v2";
+  const hidden = "Forbidden: [hidden] is not allowed on /v2";
+  for (const url of ["https://rpc.example/v2/KEY12345678", "https://rpc.example/?apikey=KEY12345678", "https://KEY12345678:x@rpc.example", "https://user:KEY12345678@rpc.example/"]) {
+    assert.equal(hideKey(says, url), hidden, url);
+    assert.equal(hideKey(`fetch ${url} failed`, url), "fetch [hidden] failed");
+  }
+  assert.equal(hideKey(says, "https://sepolia.base.org"), says);
+  assert.equal(hideKey(says, "not an address"), says);
 });
 
 test("the example files are valid", () => {

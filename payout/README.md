@@ -31,7 +31,7 @@ python3 check/recalculate.py ../../private/period-3
 
 Then:
 
-1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. Do it before you post, or not at all if the report says that it can wait. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, staff who must get a notice first because this payout takes back what they claimed too much, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. Do it before you post, or not at all if the report says that it can wait. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
    If the report says "Nothing from this run", the Safe must top up or the payroll file must hold more first.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
@@ -139,12 +139,13 @@ Where the spec leaves a detail open, the script does this:
 - **An RPC can lose events without an error.** The script notices when the contracts still show the difference, or when the previous payout read the event. What it can't notice, among events since the previous payout:
   - what happened to a node before its last registration, and older roots: the contracts no longer hold them;
   - a role that was taken and given back, or given and taken, if both events are lost;
-  - an operator whose events are all lost, or a node that came and went. The contracts have no list to compare with.
+  - an operator whose events are all lost, or a node that came and went. The contracts have no list to compare with;
+  - a wrong time for the block of a payment, a top-up or a role change. Only the times of a node's steps are in the contracts.
 
-  Losing one of those can change pay. Providers can drop a whole block range at once, so this is why **the second admin must use another provider**. The next run with a complete RPC shows it as a changed past amount.
-- **Reading gets slower as events add up.** Every block with an event costs one request, on every run: about 13 minutes for 10,000 blocks at 80 ms each. Anyone can add such events cheaply with `fundPool`. That can delay a payout, but not change or stop it. Solve this before mainnet.
+  Any of those can change pay. Providers can drop a whole block range at once, so this is why **the second admin must use another provider**. The next run with a complete RPC shows it as a changed past amount.
+- **Reading gets slower as events add up.** Every block with an event costs one request, on every run: about 13 minutes for 10,000 blocks at 80 ms each. Anyone can add such events cheaply with `fundPool`. That can't change a payout, but it can delay it. From about 1.1 million events on it stops every payout, because `chain.json` gets too large to write, until the script is changed. Solve this before mainnet.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
-- **A claim file gives a small hint about someone else.** Its proof can hold a hash of one other account's lifetime amount. Someone who knows that wallet can find the amount by trying numbers. Claims are public anyway, so this only matters for amounts not claimed yet.
+- **A claim file gives a small hint about someone else.** Its proof can hold a hash of the lifetime amount of one other account, or of two if the pool has an odd number of accounts. Someone who knows such a wallet can find the amount by trying numbers, in a small team within seconds. Claims are public anyway, so this only matters for amounts not claimed yet.
 - **Network Pool leftovers and top-ups** are never shared out in the MVP.
 
 ## Tests

@@ -153,7 +153,7 @@ No one can act on their own wallet or level. Every approval records the approver
 | Phase | Meaning | Contents |
 | --- | --- | --- |
 | **Core MVP** | The least that lets the network run on Base Sepolia | Safe, `ClientToken` (id 1), `PaymentPool`, `SkypierVPN`, payout script with a payroll file and a dormancy list, staff validators without stake, node access check in the Go node ([skypier-vpn](https://github.com/SkyPierIO/skypier-vpn)) |
-| **Pre-mainnet** | Required before real money; starts after two clean payout periods on the testnet | `ValidatorEscrow`, `HumanResources` and staff tiers, community validators, pricing contract and `permit`, `SkypierToken`, `SkypierMembership`, external audit, mainnet stake amounts |
+| **Pre-mainnet** | Required before real money; starts after two clean payout periods on the testnet | `ValidatorEscrow`, `HumanResources` and staff tiers, community validators, automatic removal of an operator's nodes, pricing contract and `permit`, `SkypierToken`, `SkypierMembership`, external audit, mainnet stake amounts |
 | **Phase 2** | Designed, built after the MVP is stable | Beta Tester badge, recognition badges, SKPC, $SKP staking and emissions, $SKP payments, investors, sponsor vaults, DAO, Diamond apps |
 | **Circle back** | Design not finished | Proof of bandwidth and a usage-based Network Pool, mAPR and the operator onboarding bonus, final stake asset, SLA criteria, Proof of Identity |
 

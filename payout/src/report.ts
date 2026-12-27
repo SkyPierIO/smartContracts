@@ -9,7 +9,7 @@ import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
 import type { Config, Person, Wallet } from "./files.ts";
 import { loweredList } from "./pause.ts";
-import type { BuilderTopUp, Cover, Payout, PeriodResult, TopUp } from "./payout.ts";
+import type { BuilderTopUp, Cover, Overpaid, Payout, PeriodResult, TopUp } from "./payout.ts";
 import type { Changes } from "./previous.ts";
 import type { PoolTree } from "./tree.ts";
 
@@ -29,6 +29,7 @@ export type ReportInput = {
   /** Set if this payout may only be calculated while PaymentPool is paused, and it wasn't: why. */
   pauseFirst: string | undefined;
   topUp: BuilderTopUp;
+  overpaid: Overpaid[];
   /** Everyone in the payroll file, past and present. */
   people: Person[];
   /** Undefined if no previous payout was given. */
@@ -55,7 +56,7 @@ export function writeReport(input: ReportInput): string {
     "## What the Safe posts",
     ...(input.pauseFirst === undefined ? toPostAndAfter(input) : ["**Nothing from this run.**"]),
     "## Overpaid accounts",
-    overpaid(payout),
+    overpaidTable(input.overpaid),
     ...periodSections(input),
     "## Changes since the previous payout",
     changesSection(input),
@@ -70,7 +71,7 @@ export function writeReport(input: ReportInput): string {
   ].join("\n\n") + "\n";
 }
 
-export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, people, changes }: ReportInput): string[] {
+export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, overpaid, people, changes }: ReportInput): string[] {
   const found: string[] = [];
   const before = [
     ...payout.pools.builder.accounts.filter((a) => a.claimed > 0n).map((a) => a.account),
@@ -98,7 +99,7 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
     // Top-ups are left out, because the amounts can still change until the pause.
     return [
       ...found,
-      `**Post nothing yet.** ${pauseFirst} Otherwise, first check that the changes below are right. Then pause ` +
+      `**Post nothing yet.** ${pauseFirst} To go on with this run, first check that the changes below are right. Then pause ` +
         'PaymentPool, and run the script again once "Read up to finalized block" above shows a time after the pause. ' +
         "Someone could still claim under the root on-chain now, and this run wouldn't know. Pausing also stops client " +
         "payments.",
@@ -168,8 +169,16 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         "the same Safe transaction as the roots, after them.",
     );
   }
-  const overpaidStaff = payout.pools.builder.accounts
-    .filter((a) => a.toRecover > 0n)
+  const takenFrom = overpaid.filter((a) => a.pool === "builder" && a.taken > 0n);
+  if (takenFrom.length > 0) {
+    found.push(
+      `**Give notice before you post:** this payout takes back what staff claimed too much: ` +
+        `${takenFrom.map((a) => `${usdc(a.taken)} USDC from ${a.account}`).join(", ")}. ` +
+        "Each of them must first get the notice the law requires. If someone hasn't had it, wait with the posting.",
+    );
+  }
+  const overpaidStaff = overpaid
+    .filter((a) => a.pool === "builder" && a.toRecover > 0n)
     .map((a) => ({ ...a, replacedBy: replacement(people, a.account) }));
   for (const { account, toRecover, replacedBy } of overpaidStaff) {
     if (replacedBy === undefined) continue;
@@ -387,13 +396,12 @@ function toPost(name: PoolName, payout: Payout): string {
   ].join("\n\n");
 }
 
-function overpaid(payout: Payout): string {
-  const rows = POOL_NAMES.flatMap((name) =>
-    payout.pools[name].accounts
-      .filter((a) => a.toRecover > 0n)
-      .map((a) => [TITLES[name], a.account, usdc(a.claimed), usdc(a.earned), usdc(a.toRecover)]),
+function overpaidTable(overpaid: Overpaid[]): string {
+  return table(
+    ["Pool", "Account", "Claimed", "Earned in paid periods", "Taken from this payout", "Still to recover"],
+    overpaid.map((a) => [TITLES[a.pool], a.account, usdc(a.claimed), usdc(a.earned), usdc(a.taken), usdc(a.toRecover)]),
+    "None.",
   );
-  return table(["Pool", "Account", "Claimed", "Earned", "Still to recover"], rows, "None.");
 }
 
 /** The period being paid, and earlier ones the previous payout didn't cover: no report has shown those amounts yet. */

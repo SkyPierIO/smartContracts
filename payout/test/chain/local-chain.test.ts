@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -262,7 +264,7 @@ test("two periods and a correction, from payments to claims", async () => {
   const more = [1, 2, 3, 4, 5, 6, 7].map((day) => ({ nodeId: anaNode, date: date(1, day) }));
   const fixed = { payroll: staff({ date: date(2, 6), type: "voluntary" }), dormancy: dormancyText([...dormant, ...more]) };
   const third = goodPayout("third", 2, fixed, ["--previous", second.out]);
-  assert.match(third.report, new RegExp(`${ana} \\| 650.000000 \\| 475.000000 \\| 175.000000`, "i"));
+  assert.match(third.report, new RegExp(`${ana} \\| 650.000000 \\| 475.000000 \\| 0.000000 \\| 175.000000`, "i"));
   assert.match(third.report, /already paid have changed/);
   await post(third.result);
   assert.equal(existsSync(claimFile(third.out, ana)), false);
@@ -278,6 +280,22 @@ test("two periods and a correction, from payments to claims", async () => {
   assert.match(again.report, /Everything was posted right/);
   assert.deepEqual(again.result.pools.network.tree, third.result.pools.network.tree);
   assert.deepEqual(again.result.pools.builder.tree, third.result.pools.builder.tree);
+
+  // Say that the folder posted last covered period 1 only: ANA earned 175 in it, so this payout takes her 300 for period 2.
+  const only1 = join(folder, "only-period-1");
+  cpSync(third.out, only1, { recursive: true });
+  writeFileSync(join(only1, "result.json"), JSON.stringify({ ...third.result, periods: third.result.periods.slice(0, 1) }));
+  const taken = goodPayout("taken", 2, fixed, ["--previous", only1]).report;
+  assert.match(taken, new RegExp(`${ana} \\| 650.000000 \\| 175.000000 \\| 300.000000 \\| 175.000000`, "i"));
+
+  // The screen shows the roots only if they may be posted. With BEN on staff too, the pool is short of what CAM claimed.
+  const { root } = third.result.pools.builder.tree;
+  assert.match(payout("screen", 2, fixed, ["--previous", third.out]).stdout, new RegExp(`builder: root ${root}`));
+  const both = payrollText([{ account: cam, departure: { date: date(1, 1), type: "voluntary" } }, { account: ben }]);
+  const { status, stdout } = payout("blocked", 2, { ...fixed, payroll: both }, ["--previous", third.out]);
+  assert.equal(status, 0);
+  assert.match(stdout, /^Don't post anything from this run\. The Safe must top up first, see report\.md/);
+  assert.doesNotMatch(stdout, /root 0x/);
 });
 
 test("the command stops when it can't trust what it reads", async () => {
@@ -350,9 +368,26 @@ test("pay data inside this public repo is refused, and an RPC address is never s
   for (const url of ["rpc.example.com/KEY", "wss://rpc.example.com/KEY", "https://"]) {
     assert.equal(start({}, url), "Stopped: RPC_URL must start with https://\n");
   }
+  assert.equal(start({}, ""), "Stopped: set RPC_URL to the RPC address of the chain\n");
+  for (const period of ["0", "1.5", "two"]) assert.match(start({ "--period": period }), /--period must be a whole number, 1 or more/);
   const unreachable = start({}, "http://127.0.0.1:1/KEY");
   assert.match(unreachable, /Stopped: HTTP request failed/);
   assert.doesNotMatch(unreachable, /KEY/);
+});
+
+test("a provider's answer that repeats the key doesn't show it", async () => {
+  const server = createServer((request, response) => response.writeHead(403).end(`no access for ${request.url}`));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const files = ["--config", "config.json", "--payroll", "payroll.json", "--dormancy", "dormancy.json", "--out", "x"];
+  const args = files.map((a, i) => (i % 2 === 0 ? a : join(folder, a)));
+  const child = spawn(process.execPath, ["src/main.ts", ...args, "--period", "3"], { env: { ...process.env, RPC_URL: `http://127.0.0.1:${port}/v2/SECRET-KEY-1` } });
+  let shown = "";
+  child.stderr.on("data", (text) => (shown += text));
+  await new Promise((resolve) => child.on("close", resolve));
+  server.close();
+  assert.match(shown, /no access for \/v2\/\[hidden\]/);
+  assert.doesNotMatch(shown, /SECRET/);
 });
 
 test("an RPC that loses one log never changes a payout unnoticed", async () => {
@@ -455,7 +490,7 @@ test("a correction that lowers an amount is refused until PaymentPool is paused"
   await send(safe, poolContract(), "pause", []);
   await finalize(at(4, 1, 2_400));
   const correction = goodPayout("correction", 3, fixed, ["--previous", previous]);
-  assert.match(correction.report, new RegExp(`${cam} \\| 100.000000 \\| 0.000000 \\| 100.000000`, "i"));
+  assert.match(correction.report, new RegExp(`${cam} \\| 100.000000 \\| 0.000000 \\| 0.000000 \\| 100.000000`, "i"));
   await post(correction.result);
   await send(safe, poolContract(), "unpause", []);
   // Now two accounts share the 700: ANA gets 350 and BEN 6/14 of 350. Both can claim it in full. This list has none of
