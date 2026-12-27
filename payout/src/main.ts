@@ -21,7 +21,7 @@ import type { Config } from "./files.ts";
 import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "./files.ts";
 import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
-import { builderTopUp, computePayout } from "./payout.ts";
+import { builderTopUp, checkHolds, closedThrough, computePayout } from "./payout.ts";
 import { changesSince, checkNoneLost } from "./previous.ts";
 import { notYet, usdc, writeReport } from "./report.ts";
 
@@ -72,6 +72,10 @@ async function main(): Promise<void> {
   const changes = previous && changesSince(previous, payout, inputs);
   const posted = { network: lastRoot(events, "network"), builder: lastRoot(events, "builder") };
   notOlderThan(posted, calendar, period);
+  // Another folder's lines say nothing about the root on-chain. What to do about that folder is in the report. A total or a
+  // period end that was typed wrong doesn't make it another folder.
+  const isPrevious = changes?.toPost.builder?.root === posted.builder?.root;
+  checkHolds(payroll, previous !== undefined && isPrevious ? parsePayroll(previous.payroll, calendar) : undefined, closedThrough(events, calendar), period);
   const paused = await isPaused(client, config, chain.block.number);
   const pauseFirst = paused ? undefined : whyPause(posted, changes, payout);
   const claims = claimFiles(payout, config, period);
@@ -98,7 +102,7 @@ async function main(): Promise<void> {
   }
   writeFolder(out, { ...inputs, chain, period, payout, claims, report });
 
-  const reason = notYet({ payout, topUp });
+  const reason = notYet({ payout, topUp, posted });
   if (reason !== undefined) console.log(`Don't post anything from this run. ${reason}, see report.md`);
   for (const [name, pool] of reason === undefined ? Object.entries(payout.pools) : []) {
     console.log(

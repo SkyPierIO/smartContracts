@@ -13,7 +13,7 @@ import type { PayoutEvent } from "../src/events.ts";
 import type { Hold } from "../src/files.ts";
 import { heldIn, parseDormancy, parsePayroll } from "../src/files.ts";
 import type { Payout } from "../src/payout.ts";
-import { builderTopUp, computePayout, holdFrom } from "../src/payout.ts";
+import { builderTopUp, checkHolds, computePayout, holdFrom } from "../src/payout.ts";
 import { ANA, BEN, CAM, at, calendar, claimed, date, dormancyText, payment, payrollText, posted, random, topUp } from "./helpers.ts";
 
 const NONE = parseDormancy(dormancyText([]));
@@ -45,10 +45,17 @@ function history(seed: number) {
   if (chance(0.4)) events.push(payment(at(period + 1, 1, 10_000), 0n, BigInt(int(17))));
   if (chance(0.3)) events.push(topUp(at(period + 1, 1, 10_000), "builder", BigInt(1 + int(16))));
   events.sort((a, b) => a.time - b.time);
-  // Lines that rise, fall, hold too much, or are missing.
+  // Lines that rise, hold too much, fall later, or are missing.
   const periods = Array.from({ length: period + 1 }, (_, i) => i + 1).filter(() => chance(0.4));
   const tooMuch = chance(0.3) ? 60 : 0;
-  const held = periods.map((fromPeriod) => ({ fromPeriod, usdc: `0.${String(tooMuch + int(30)).padStart(6, "0")}` }));
+  let last = 0;
+  const held = periods.map((fromPeriod) => {
+    let amount = tooMuch + int(30);
+    // `checkHolds` refuses lines that fall between two periods without a root.
+    if (fromPeriod > closed + 1 && fromPeriod <= period && amount < last) amount = last;
+    last = amount;
+    return { fromPeriod, usdc: `0.${String(amount).padStart(6, "0")}` };
+  });
   // An hourly rate of one base unit: full time at level 1.000 pays 72 of them per period, part time for a few days 3.
   const rates = [{ fromPeriod: 1, usdcPerHour: "0.000001" }];
   const payroll = parsePayroll(payrollText(people, rates, held), calendar);
@@ -56,7 +63,7 @@ function history(seed: number) {
 }
 
 test(`each top-up in the report is enough whatever others add, and nearly nothing smaller is, on ${SEEDS} tiny histories`, () => {
-  const seen = { money: 0, lineOnly: 0, lowered: 0, inFull: 0, inFullByLine: 0, fallingLine: 0, severalPeriods: 0, posted: 0 };
+  const seen = { money: 0, lineOnly: 0, lowered: 0, inFull: 0, inFullByLine: 0, severalPeriods: 0, posted: 0 };
   // The last three reach corners that most histories don't.
   for (const seed of [...Array.from({ length: SEEDS }, (_, i) => i + 1), 165, 237, 618]) {
     const { period, first, events, payroll } = history(seed);
@@ -89,11 +96,8 @@ test(`each top-up in the report is enough whatever others add, and nearly nothin
     const inFull = (p: Payout) => p.periods.every((q) => q.period < first || q.builder.shortfall === 0n);
 
     const { overpaid, regularPay } = builderTopUp(events, payroll, NONE, calendar, period, now, 1n);
-    const open = Array.from({ length: Math.max(0, period - first + 1) }, (_, i) => heldIn(payroll, first + i));
-    const falls = open.some((h, i) => h < (open[i - 1] ?? 0n));
-    const highest = open.reduce((a, b) => (a > b ? a : b), 0n);
-    // One new entry can't keep a falling line as it is. If the report changes that line, everyone counts from its highest amount.
-    const start = pay(0n, falls && overpaid !== undefined ? flat(highest) : undefined);
+    checkHolds(payroll, payroll, first - 1, period);
+    const start = pay(0n, undefined);
     const fail = (why: string) => `seed ${seed}: ${why}`;
 
     // Rounding can leave a unit per person and period. The amounts must not count on it, because someone else's money can
@@ -123,13 +127,12 @@ test(`each top-up in the report is enough whatever others add, and nearly nothin
       const cheaper = everyHold.some((h) => survives(amount, h) && noLower(pay(amount, h), start));
       assert.ok(!cheaper, fail("less money is enough"));
     }
-    if (step.amount === 0n && !falls) {
+    if (step.amount === 0n) {
       // No hold pays people clearly more without leaving the pool short.
       const better = everyHold.filter((h) => total(pay(0n, h)) > total(done) + 2n * spare && survives(0n, h) && holdsUp(0n, h));
       assert.deepEqual(better, [], fail("too much is held"));
       if (overpaid !== undefined) ++seen[overpaid.tooLow ? "lineOnly" : "lowered"];
     }
-    if (falls) ++seen.fallingLine;
     if (first < period) ++seen.severalPeriods;
     if (first > period) ++seen.posted;
 

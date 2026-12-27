@@ -12,7 +12,7 @@ import type { PayoutEvent, PoolName } from "../src/events.ts";
 import type { Dormancy, Payroll } from "../src/files.ts";
 import { heldIn, parseDormancy, parsePayroll } from "../src/files.ts";
 import type { Payout } from "../src/payout.ts";
-import { builderTopUp, computePayout, holdFrom } from "../src/payout.ts";
+import { builderTopUp, checkHolds, closedThrough, computePayout, holdFrom } from "../src/payout.ts";
 import { usdc } from "../src/report.ts";
 import type { TestHold, TestPerson } from "./helpers.ts";
 import { ANA, BEN, CAM, activeFrom, at, calendar, claimed, date, dormancyText, node, payment, payrollText, random, topUp } from "./helpers.ts";
@@ -85,6 +85,7 @@ function simulate(seed: number, generous: boolean) {
   };
 
   let previous: Payout | undefined;
+  let lastPayroll: Payroll | undefined;
   for (let period = 1; period <= PERIODS; ++period) {
     // During the period: payments, some claims, an operator that stops or a dormant week.
     for (let i = int(4); i > 0; --i) {
@@ -143,6 +144,7 @@ function simulate(seed: number, generous: boolean) {
     // In chain order; events of one second stay in the order they were made.
     const inOrder = () => events.toSorted((a, b) => a.time - b.time);
     const compute = () => computePayout(inOrder(), ...read(), calendar, period);
+    checkHolds(read()[0], lastPayroll, closedThrough(inOrder(), calendar), period);
     let payout = compute();
     const asked = builderTopUp(inOrder(), ...read(), calendar, period, now);
     if (payout.periods.at(-1)?.builder.shortfall !== 0n) ++seen.shortfalls;
@@ -200,6 +202,7 @@ function simulate(seed: number, generous: boolean) {
     }
     someClaims(now + 120, 0.5);
     previous = payout;
+    lastPayroll = read()[0];
   }
 
   // At the end everyone claims all that their last tree gives them. `claim` fails if the pool can't pay someone.

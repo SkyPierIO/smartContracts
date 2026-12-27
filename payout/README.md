@@ -31,7 +31,7 @@ python3 check/recalculate.py ../../private/period-3
 
 Then:
 
-1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. Do it before you post, or not at all if the report says that it can wait. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
    If the report says "Nothing from this run", the Safe must top up or the payroll file must hold more first.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
@@ -98,7 +98,7 @@ Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds
 - `departure.type`: `voluntary`, `layoff` or `for cause`.
 - `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
 - **Never delete someone who has left.** Enter a departure date. Deleting them takes away their past pay and gives it to others.
-- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line, also when it must be lowered. If you forget it after a top-up, don't pay again: add the line that the earlier report gave, and run again.
+- `heldForOverpaid` (optional): how much of the Builder Pool's top-ups is held for accounts that have claimed too much, from a period on. The report gives the exact line, also when it must be lowered. If you forget it after a top-up, don't pay again: add the line that the earlier report gave, and run again. Never change a line for a period that has a root, except to lower a mistake in the last one: the script stops, because that can lower pay that was posted. It also stops if the amount falls between two periods without a root.
 - `level`: text with three decimals, `"1.000"` to `"6.999"`. `workClass`: `Full Time`, `Full Time Flex` or `Part Time`.
 
 **Dormancy list**: one entry per dormant day of a node, with the node id and the UTC date. The day must be over. **Keep the entries of all past periods**, because the script recalculates from period 1 every time: a list with only this period's days would pay all earlier dormant days. The report warns if entries are gone.

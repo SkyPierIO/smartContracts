@@ -9,10 +9,11 @@ import { decodeFunctionData, encodeAbiParameters, keccak256, parseAbi, parseAbiP
 import type { PostedRoot } from "../src/chain.ts";
 import { claimFiles } from "../src/claims.ts";
 import type { PayoutEvent } from "../src/events.ts";
+import type { Payroll } from "../src/files.ts";
 import { parseDormancy, parsePayroll } from "../src/files.ts";
 import { whyPause } from "../src/pause.ts";
 import type { BuilderTopUp, TopUp } from "../src/payout.ts";
-import { builderTopUp, closedThrough } from "../src/payout.ts";
+import { builderTopUp, checkHolds, closedThrough } from "../src/payout.ts";
 import { changesSince, checkNoneLost } from "../src/previous.ts";
 import type { ReportInput } from "../src/report.ts";
 import { usdc, warnings, writeReport } from "../src/report.ts";
@@ -449,31 +450,120 @@ test("a tiny top-up from an outsider can't hold up a payout", () => {
   }
 });
 
-test("a line that falls between two open periods: it stays if it works, and else one top-up is enough", () => {
-  // ANA works in period 2 only and BEN from period 3 on, 1,440 each. Clients paid nothing. BEN claimed too much before.
-  const people = [
-    { account: ANA, startDate: date(2, 1), departure: { date: date(2, 14), type: "voluntary" } },
-    { account: BEN, startDate: date(3, 1) },
-  ];
-  const events = (claim: number, added: number) => [
+test("a line that lowers a posted period's pay stops the script, and so does one that falls between two open periods", () => {
+  const lines = (...held: [number, string][]) =>
+    parsePayroll(payrollText([{ account: ANA }], undefined, held.map(([fromPeriod, usdc]) => ({ fromPeriod, usdc }))), calendar);
+  const check = (now: Payroll, before: Payroll | undefined, closed: number, period: number) => () => checkHolds(now, before, closed, period);
+  // Period 2 has a root. It held nothing, so the line may start in period 3, but not in period 2.
+  const changed = /heldForOverpaid is 720 for period 2, but was 0 when its root was posted.*start the new line at period 3$/;
+  assert.throws(check(lines([2, "720"]), lines(), 2, 3), changed);
+  assert.throws(check(lines([2, "720"]), lines(), 2, 2), changed);
+  assert.throws(check(lines([1, "0.5"], [2, "0"]), lines(), 2, 3), /is 0\.5 for period 1, but was 0 when/);
+  // Holding less corrects a mistake: it only pays more.
+  assert.doesNotThrow(check(lines([2, "720"]), lines([2, "7200"]), 2, 2));
+  // But not once period 3 has a root too, because the 6,480 may have paid people there.
+  assert.throws(check(lines([2, "720"]), lines([2, "7200"], [3, "720"]), 3, 4), /is 720 for period 2, but was 7200 when.*start the new line at period 4$/);
+  assert.doesNotThrow(check(lines([3, "720"]), lines(), 2, 3));
+  assert.doesNotThrow(check(lines([2, "720"]), lines(), 1, 2));
+  assert.doesNotThrow(check(lines([1, "720"], [2, "720.0"]), lines([1, "720"]), 2, 3));
+  assert.doesNotThrow(check(lines([2, "720"]), undefined, 2, 3)); // The report says "Stop" when that folder is missing.
+  // Periods 2 and 3 have no root.
+  const falls = lines([2, "1000"], [3, "0"]);
+  assert.throws(check(falls, lines(), 1, 3), /falls from 1000 to 0 in period 3, but period 2 has no root yet\. Use one amount from period 2 on/);
+  assert.doesNotThrow(check(falls, falls, 2, 3)); // Period 2 is posted.
+  assert.doesNotThrow(check(falls, lines(), 1, 2)); // Period 3 isn't paid yet.
+  assert.doesNotThrow(check(lines([1, "9"], [2, "0"], [3, "5"]), lines([1, "9"]), 1, 3));
+});
+
+/** CAM claimed 2,160 for period 1, corrected to 1,440: 720 too much. ANA is owed 1,440 in every period. */
+const TWO = [{ account: ANA }, { account: CAM, departure: { date: date(1, 14), type: "voluntary" } }];
+const tooMuch = [
+  payment(at(1, 2), 0n, USDC(3_600)),
+  posted(at(2, 1), "builder", 1, USDC(3_600)),
+  claimed(at(2, 1, 50_000), "builder", CAM, USDC(2_160)),
+  claimed(at(2, 1, 50_000), "builder", ANA, USDC(1_440)),
+];
+const reportFor = (events: PayoutEvent[], held: TestHold[] | undefined, builderRoot?: PostedRoot) => {
+  const payout = run(2, events, { people: TWO, held });
+  return writeReport({ ...reportInput(2, events, TWO), payout, topUp: topUpFor(2, events, TWO, held), posted: { network: undefined, builder: builderRoot } });
+};
+
+test("money for overpaid accounts that can wait: before the posting or not at all, because a line for a posted period changes its pay", () => {
+  // Period 2 has 1,000 from clients and 1,000 of top-ups. 440 of those pay ANA, 560 are left, and 160 is missing. The 720
+  // that clients paid after period 2 covers that for now.
+  const events = [...tooMuch, payment(at(2, 3), 0n, USDC(1_000)), topUp(at(2, 5), "builder", USDC(1_000)), payment(at(3, 1, 10), 0n, USDC(720))];
+  const hold = { fromPeriod: 2, amount: USDC(720) };
+  assert.deepEqual(topUpFor(2, events, TWO).overpaid, { amount: USDC(160), hold, tooLow: true, morePay: 0n });
+  // The file doesn't hold the 560 either, so waiting would cost the Safe 720 in place of 160.
+  assert.match(reportFor(events, undefined), /\*\*Do the following before you post\.\*\* Otherwise the next payout also spends the top-ups/);
+  assert.match(reportFor(events, undefined), /setMerkleRoot/);
+  // Found after period 2 was posted, the line starts in period 3. The 560 still can't wait for the payout after it.
+  const { root, totalCumulative: total, periodEnd } = run(2, events, { people: TWO }).pools.builder.tree as PoolTree;
+  const late = [...events, posted(at(3, 1, 20), "builder", 2, total)];
+  assert.deepEqual(topUpFor(2, late, TWO).overpaid, { amount: USDC(160), hold: { ...hold, fromPeriod: 3 }, tooLow: true, morePay: 0n });
+  assert.match(reportFor(late, undefined, { root, total, periodEnd }), /\*\*Do the following before the next payout\.\*\*/);
+  // Without any top-ups there, it can wait, but then the line must wait too.
+  const none = [...tooMuch, payment(at(2, 3), 0n, USDC(1_440)), payment(at(3, 1, 10), 0n, USDC(720))];
+  assert.deepEqual(topUpFor(2, none, TWO).overpaid, { amount: USDC(720), hold, tooLow: false, morePay: 0n });
+  assert.match(reportFor(none, undefined), /\*\*Either do the following before you post, or post now and do none of it:\*\*/);
+  // If the line is there already, only money is missing, and that changes nobody's pay at any time.
+  const line = [{ fromPeriod: 2, usdc: "720" }];
+  assert.deepEqual(topUpFor(2, none, TWO, line).overpaid, { amount: USDC(720), hold: undefined, tooLow: false, morePay: 0n });
+  const some = [...none, topUp(at(3, 1, 11), "builder", USDC(100))];
+  assert.deepEqual(topUpFor(2, some, TWO, line).overpaid, { amount: USDC(620), hold: undefined, tooLow: false, morePay: 0n });
+  assert.match(reportFor(none, line), /The Safe can add it now or then\./);
+  // This is why: posted first, then the money and the line of period 2. ANA's posted 1,440 would drop to 1,280.
+  const after = [...events, posted(at(3, 1, 20), "builder", 2), topUp(at(3, 1, 30), "builder", USDC(160))];
+  assert.equal(builder(run(2, after, { people: TWO, held: line }), 2)[ANA]?.[0], USDC(1_280));
+  assert.equal(builder(run(2, after, { people: TWO, held: [{ fromPeriod: 3, usdc: "720" }] }), 2)[ANA]?.[0], USDC(1_440));
+  assert.equal(topUpFor(2, after, TWO, [{ fromPeriod: 3, usdc: "720" }]).overpaid, undefined);
+});
+
+test("money for overpaid accounts that also frees pay can't wait until after the posting", () => {
+  // ANA has claimed 720 too much, and earns it back in period 2 if she is paid. The file holds 720, but only 500 is there.
+  const people = [{ account: ANA }];
+  const events = [
+    payment(at(1, 2), 0n, USDC(1_440)),
     posted(at(2, 1), "builder", 1),
-    claimed(at(2, 2), "builder", BEN, USDC(claim)),
-    topUp(at(2, 3), "builder", USDC(added)),
+    claimed(at(2, 2), "builder", ANA, USDC(2_160)),
+    topUp(at(2, 5), "builder", USDC(500)),
+    payment(at(3, 1, 10), 0n, USDC(1_440)),
   ];
-  // Period 2 holds all 1,000, so period 3 can pay it to BEN. He has then earned more than the 500 he claimed.
-  const works = [{ fromPeriod: 2, usdc: "1000" }, { fromPeriod: 3, usdc: "0" }];
-  assert.equal(topUpFor(3, events(500, 1_000), people, works).overpaid, undefined);
-  // Nobody is overpaid, and period 3 frees 100 for BEN. One lower amount from period 2 on would pay more in all, but to
-  // ANA and not to him. So the open periods stay as they are, and only later ones hold less.
-  const idle = topUpFor(3, events(1, 1_000), people, [{ fromPeriod: 2, usdc: "1000" }, { fromPeriod: 3, usdc: "900" }]).overpaid;
-  assert.deepEqual(money(idle), { amount: 0n, hold: { fromPeriod: 4, amount: 0n } });
-  // He claimed 1,000, and period 3 frees only 400 of 600 for him. With one amount for both periods, 600 pays nobody and
-  // 400 is missing. Asking for that with 600 held would pay it to ANA, and the Safe would be asked again.
-  const wrong = [{ fromPeriod: 2, usdc: "600" }, { fromPeriod: 3, usdc: "200" }];
-  const step = topUpFor(3, events(1_000, 600), people, wrong).overpaid;
-  assert.deepEqual(money(step), { amount: USDC(400), hold: { fromPeriod: 2, amount: USDC(1_000) } });
-  const after = [...events(1_000, 600), topUp(at(4, 1), "builder", USDC(400))];
-  assert.equal(topUpFor(3, after, people, [{ fromPeriod: 2, usdc: "1000" }]).overpaid, undefined);
+  const held = [{ fromPeriod: 2, usdc: "720" }];
+  const asked = topUpFor(2, events, people, held);
+  assert.deepEqual(asked.overpaid, { amount: USDC(220), hold: { fromPeriod: 2, amount: 0n }, tooLow: false, morePay: USDC(720) });
+  const text = warnings({ ...reportInput(2, events, people), payout: run(2, events, { people, held }), topUp: asked }).join("\n");
+  assert.match(text, /\*\*Do the following before you post\.\*\* It also gives 720\.000000 USDC more regular pay now\. If you post without that/);
+  // Without a line, she is paid 500 now, and the 220 still has to come before the posting.
+  const noLine = topUpFor(2, events, people);
+  assert.deepEqual(noLine.overpaid, { amount: USDC(220), hold: undefined, tooLow: false, morePay: USDC(220) });
+  const short = warnings({ ...reportInput(2, events, people), topUp: noLine }).join("\n");
+  assert.match(short, /\*\*Do the following before you post\.\*\* It also gives 220\.000000 USDC/);
+});
+
+test("money that arrives after a right posting doesn't take it back, also without the line for it", () => {
+  const events = [...tooMuch, payment(at(2, 3), 0n, USDC(1_440)), payment(at(3, 1, 10), 0n, USDC(720))];
+  const { root, totalCumulative: total, periodEnd } = run(2, events, { people: TWO }).pools.builder.tree as PoolTree;
+  const later = [...events, posted(at(3, 1, 20), "builder", 2, total), topUp(at(3, 1, 30), "builder", USDC(720))];
+  const text = reportFor(later, undefined, { root, total, periodEnd });
+  assert.match(text, /must hold 720\.000000 USDC.*`\{ "fromPeriod": 3, "usdc": "720\.000000" \}`/);
+  assert.match(text, /Everything was posted right\. Now send/);
+  assert.doesNotMatch(text, /Nothing from this run/);
+});
+
+test("a line that rises between two open periods, and holds too much in the last one, is lowered to what is needed", () => {
+  // BEN claimed 500 that he never earned. Top-ups of 2,440 pay ANA's 1,440 in period 2, and period 3 holds the other 1,000.
+  const people = [{ account: ANA }];
+  const events = [payment(at(1, 2), 0n, USDC(1_440)), posted(at(2, 1), "builder", 1), claimed(at(2, 2), "builder", BEN, USDC(500)), topUp(at(2, 5), "builder", USDC(2_440))];
+  const { overpaid } = topUpFor(3, events, people, [{ fromPeriod: 2, usdc: "0" }, { fromPeriod: 3, usdc: "1000" }]);
+  // 500, and room for a base unit from someone else, rounded up to a cent.
+  assert.deepEqual(money(overpaid), { amount: 0n, hold: { fromPeriod: 2, amount: USDC(500) + 10_000n } });
+  assert.equal(overpaid?.morePay, USDC(500) - 10_000n);
+  // With pay in full there is nothing to gain, but the line would swallow a later top-up.
+  const full = topUpFor(3, [...events, payment(at(4, 1), 0n, 1n), topUp(at(4, 1, 5), "builder", USDC(940))], people, [{ fromPeriod: 2, usdc: "0" }, { fromPeriod: 3, usdc: "500" }]);
+  assert.deepEqual(full, { overpaid: undefined, regularPay: undefined });
+  const idle = topUpFor(2, events.slice(0, 2), people.slice(1), [{ fromPeriod: 2, usdc: "0" }, { fromPeriod: 3, usdc: "9" }]);
+  assert.deepEqual(money(idle.overpaid), { amount: 0n, hold: { fromPeriod: 2, amount: 0n } });
 });
 
 test("a line that holds too much never stops the script, and is lowered in the period being paid", () => {
@@ -615,6 +705,7 @@ test("while PaymentPool is paused, the report ends the posting with unpause, and
   assert.match(writeReport(input), /Everything was posted right\. Once PaymentPool is unpaused, send each person/);
   const text = writeReport({ ...input, posted: { network: undefined, builder: undefined } });
   assert.match(text, /\| periodEnd \|[^\n]*\n\n\*\*Then `unpause`\*\*, last in the same Safe transaction/);
+  assert.match(text, /Nobody can claim before that, also if you leave the roots as they are/);
   assert.doesNotMatch(writeReport({ ...input, paused: false, posted: { network: undefined, builder: undefined } }), /unpause/);
   // The folder on-chain is lost, so only the pause still protects people who can claim.
   assert.match(warnings({ ...input, changes: undefined })[0] ?? "", /^\*\*Stop:\*\* a root is already on-chain but no previous/);
@@ -719,6 +810,10 @@ test("money arrives between the run and the posting: the report says the posting
     return writeReport({ ...reportInput(1, [paid], people), period, payout: now, changes, posted: { network: undefined, builder: onChain } });
   };
   const right = { root, total, periodEnd };
+  const low = { overpaid: { amount: 0n, hold: { fromPeriod: 1, amount: 1n }, tooLow: true, morePay: 0n }, regularPay: undefined };
+  const changed = changesSince({ result: asJson(before), ...files }, payout, files);
+  const blocked = writeReport({ ...reportInput(1, [paid], people), payout, changes: changed, topUp: low, posted: { network: undefined, builder: right } });
+  assert.match(blocked, /previous folder was posted right\*\*, so its claim files can be sent\.\n\n\*\*Nothing from this run/);
   assert.match(report(right), /previous folder was posted right\*\*, so its claim files can be sent.* leave it: the next payout adds the/);
   // Not if a value was wrong, if nothing is on-chain, or for the next period's payout.
   assert.doesNotMatch(report({ ...right, total: total - 1n }), /posted right\*\*/);
@@ -804,6 +899,8 @@ test("the Network Pool can be short too: the report says how much the Safe must 
   const events = [...active, payment(at(1, 2), USDC(10), USDC(3_000)), claimed(at(2, 1), "network", BEN, USDC(4))];
   const text = warnings(reportInput(1, events, [{ account: ANA }])).join("\n");
   assert.match(text, /Network Pool: the contract will refuse this root.*fundPool with pool 0 and 4000000 base units/);
+  const report = writeReport({ ...reportInput(1, events, [{ account: ANA }]), posted: { network: undefined, builder: undefined } });
+  assert.match(report, /\*\*Nothing from this run\.\*\* The Safe must top up first/);
 });
 
 test("amounts are written with all six decimals", () => {

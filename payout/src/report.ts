@@ -9,7 +9,7 @@ import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
 import type { Config } from "./files.ts";
 import { loweredList } from "./pause.ts";
-import type { BuilderTopUp, Payout, PeriodResult, TopUp } from "./payout.ts";
+import type { BuilderTopUp, Cover, Payout, PeriodResult, TopUp } from "./payout.ts";
 import type { Changes } from "./previous.ts";
 import type { PoolTree } from "./tree.ts";
 
@@ -184,13 +184,30 @@ function builderMoney({ overpaid: cover, regularPay }: BuilderTopUp, payout: Pay
     `end \`heldForOverpaid\` in the payroll file with \`{ "fromPeriod": ${hold.fromPeriod}, "usdc": ` +
       `"${usdc(hold.amount).replaceAll(",", "")}" }\`, in place of any entry for that period or later`;
   const again = "Run the script again once the payment is in a finalized block.";
+  // Once this period has a root, new money pays nobody in it any more, and a line for it would change its pay.
+  const when = ({ hold, tooLow, morePay }: Cover) => {
+    const forLater = morePay === 0n && (hold === undefined || hold.fromPeriod > payout.periods.length);
+    if (tooLow || morePay > 0n) {
+      return (
+        `**Do the following before ${forLater ? "the next payout" : "you post"}.** ` +
+        (tooLow
+          ? "Otherwise the next payout also spends the top-ups that are there for this, and the Safe would have to add them again."
+          : `It also gives ${usdc(morePay)} USDC more regular pay now. If you post without that, these people don't get it later.`)
+      );
+    }
+    if (forLater) return "The Safe can add it now or then.";
+    return (
+      "**Either do the following before you post, or post now and do none of it:** the next report then gives the amount " +
+      "and the line. Never post first and do it after that."
+    );
+  };
   if (cover !== undefined && cover.amount > 0n) {
     found.push(
       (payout.pools.builder.topUpNeeded > 0n
         ? "Builder Pool: the contract will refuse this root until the Safe adds money for accounts that have claimed more " +
           "than they earned. "
         : "Builder Pool: accounts have claimed more than they earned. Client money covers that for now, so the contract " +
-          "accepts this root, but the next payout spends that money. The Safe can add it now or then. ") +
+          `accepts this root, but the next payout spends that money. ${when(cover)} `) +
         `First check that the overpaid accounts below are right. Then ${addMoney("builder", cover.amount)}` +
         (cover.hold === undefined
           ? `. ${again}`
@@ -201,7 +218,7 @@ function builderMoney({ overpaid: cover, regularPay }: BuilderTopUp, payout: Pay
   } else if (cover?.tooLow) {
     found.push(
       `Builder Pool: the payroll file must hold ${usdc(cover.hold?.amount ?? 0n)} USDC for overpaid accounts, but it holds ` +
-        "less. The next payout would spend that money on regular pay, and the Safe would have to add it again. First " +
+        "less for the next payout. That would spend the money on regular pay, and the Safe would have to add it again. So " +
         `${line(cover)}, and run the script again.`,
     );
   } else if (cover !== undefined) {
@@ -240,36 +257,22 @@ function addMoney(name: PoolName, amount: bigint): string {
 }
 
 /** What must be put right before any root of this run may be posted, or undefined. */
-export function notYet({ payout, topUp }: Pick<ReportInput, "payout" | "topUp">): string | undefined {
+export function notYet({ payout, topUp, posted }: Pick<ReportInput, "payout" | "topUp" | "posted">): string | undefined {
   // This goes for both pools: posting one root alone would leave no previous folder that matches both.
   if (POOL_NAMES.some((name) => payout.pools[name].topUpNeeded > 0n)) return "The Safe must top up first";
   // A line that is too high doesn't stop the payout: a tiny top-up from anyone makes it a little too high.
-  if (topUp.overpaid?.amount === 0n && topUp.overpaid.tooLow) return "`heldForOverpaid` in the payroll file must be raised first";
+  // Once everything is posted, the line matters for the next payout, not for this one.
+  if (topUp.overpaid?.amount === 0n && topUp.overpaid.tooLow && !allPosted(payout, posted)) return "`heldForOverpaid` in the payroll file must be raised first";
   return undefined;
 }
 
 function toPostAndAfter(input: ReportInput): string[] {
   const { period, payout, posted, paused, changes, claimFiles } = input;
-  const reason = notYet(input);
-  if (reason !== undefined) {
-    return [`**Nothing from this run.** ${reason}, see above. Then run the script again: the roots can change.`];
-  }
-  const done = POOL_NAMES.filter((name) => isPosted(payout.pools[name].tree, posted[name]));
-  const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
   const pools = POOL_NAMES.map((name) =>
-    done.includes(name)
+    isPosted(payout.pools[name].tree, posted[name])
       ? `**${TITLES[name]}: post nothing.** The root on-chain is this one, with the right total and period end.`
       : toPost(name, payout),
   );
-  if (trees.length === 0) return pools;
-  if (done.length === trees.length) {
-    return [
-      ...pools,
-      `Everything was posted right. ${paused ? "Once PaymentPool is unpaused," : "Now"} send each person their own file from ` +
-        "`claims/` in the folder that was posted, privately. Never send anyone `result.json`, this report or someone " +
-        "else's file.",
-    ];
-  }
   // Money can arrive after the run whose roots were posted. That posting is still right. A changed file is a correction.
   const onlyMoneyArrived =
     changes !== undefined &&
@@ -278,10 +281,27 @@ function toPostAndAfter(input: ReportInput): string[] {
     changes.coveredThrough >= period &&
     POOL_NAMES.some((name) => posted[name] !== undefined) &&
     POOL_NAMES.every((name) => sameRoot(changes.toPost[name], posted[name]));
+  const postedRight = `**The previous folder was posted right**, so its claim files can be sent${paused ? " once PaymentPool is unpaused" : ""}.`;
+  const reason = notYet(input);
+  if (reason !== undefined) {
+    return [
+      ...(onlyMoneyArrived ? [postedRight] : []),
+      `**Nothing from this run.** ${reason}, see above. Then run the script again: the roots can change.`,
+    ];
+  }
+  if (allPosted(payout, posted)) {
+    return [
+      ...pools,
+      `Everything was posted right. ${paused ? "Once PaymentPool is unpaused," : "Now"} send each person their own file from ` +
+        "`claims/` in the folder that was posted, privately. Never send anyone `result.json`, this report or someone " +
+        "else's file.",
+    ];
+  }
+  if (POOL_NAMES.every((name) => payout.pools[name].tree === undefined)) return pools;
   return [
     ...(onlyMoneyArrived
       ? [
-          `**The previous folder was posted right**, so its claim files can be sent${paused ? " once PaymentPool is unpaused" : ""}. ` +
+          `${postedRight} ` +
             'Since then, amounts have changed: see "Changes since the previous payout". The roots below are new. You can ' +
             "post them now, or leave it: the next payout adds the difference.",
         ]
@@ -301,6 +321,12 @@ function toPostAndAfter(input: ReportInput): string[] {
         "Never send anyone `result.json`, this report or someone else's file.",
     ]),
   ];
+}
+
+/** Every root this run gives is on-chain already. */
+function allPosted(payout: Payout, posted: ReportInput["posted"]): boolean {
+  const trees = POOL_NAMES.filter((name) => payout.pools[name].tree !== undefined);
+  return trees.length > 0 && trees.every((name) => isPosted(payout.pools[name].tree, posted[name]));
 }
 
 function isPosted(tree: PoolTree | undefined, root: PostedRoot | undefined): boolean {

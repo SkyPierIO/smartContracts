@@ -1,5 +1,5 @@
 /** The whole calculation: from events and files to each account's lifetime total and one tree per pool. */
-import { zeroAddress } from "viem";
+import { formatUnits, zeroAddress } from "viem";
 import type { Address } from "viem";
 
 import type { BuilderMoney, BuilderPeriod } from "./builder.ts";
@@ -82,7 +82,7 @@ export function computePayout(
 /** Money for the Builder Pool, and the `heldForOverpaid` entry it needs. No entry if the payroll file is right already. */
 export type TopUp = { amount: bigint; hold: Hold | undefined };
 export type Cover = TopUp & {
-  /** The file holds too little, so the next period would spend what covers overpaid accounts. */
+  /** The file holds too little of the top-ups that are there, so the next period would spend what covers overpaid accounts. */
   tooLow: boolean;
   /** How much more regular pay the new entry pays, if the file holds too much. */
   morePay: bigint;
@@ -106,6 +106,8 @@ const CENT = 10_000n;
  *
  * The amounts don't count on what rounding leaves in the pool. One more base unit from anyone can turn such a remainder
  * into pay, and the contract would then refuse the root.
+ *
+ * Lines that `checkHolds` refuses give wrong advice here.
  */
 export function builderTopUp(
   events: PayoutEvent[],
@@ -143,26 +145,21 @@ export function builderTopUp(
     return { amount, hold: isHeld && heldIn(payroll, first) === held ? undefined : { fromPeriod: first, amount: held } };
   };
 
-  let result = computePayout(events, payroll, dormancy, calendar, period);
+  const result = computePayout(events, payroll, dormancy, calendar, period);
   const isWrong = gap(result) > 0n || tooLittleHeld(result);
-  const holds = result.periods.slice(first - 1).map((p) => heldIn(payroll, p.period));
-  const highest = holds.reduce(max, 0n);
-  // The new entry holds one amount in all these periods. If the file holds less in a later one, that moves money between
-  // periods. So then only a wrong file is changed, starting from its highest amount.
-  const falls = holds.some((h, i) => h < (holds[i - 1] ?? 0n));
-  if (isWrong && falls) result = compute(highest, 0n);
   const excess = toRecover(result);
   const missing = gap(result) > 0n ? excess - topUpsLeft(result) : 0n;
 
   let overpaid: BuilderTopUp["overpaid"];
-  if (isWrong) overpaid = { ...topUp(missing, excess), tooLow: missing === 0n, morePay: 0n };
-  if (isShort(result) && (isWrong || !falls)) {
+  if (isWrong) overpaid = { ...topUp(missing, excess), tooLow: min(excess, topUpsLeft(result)) - next >= small, morePay: 0n };
+  if (isShort(result)) {
     // Holding less pays people more, and never less, so the gap only grows. Look for the least that leaves none. Everyone
     // who isn't overpaid can still get one base unit more per period from someone else's top-up, so leave room for that.
     const room = (payout: Payout) => {
       const over = new Set(payout.pools.builder.accounts.filter((a) => a.toRecover > 0n).map((a) => a.account));
       return BigInt(openPeriods(payout).flatMap((p) => p.people).filter((p) => !over.has(p.account)).length);
     };
+    const highest = heldIn(payroll, period); // Lines never fall between open periods.
     const start = isWrong ? excess : min(highest, topUpsLeft(compute(highest, 0n)));
     const enough = (h: bigint) => {
       const payout = compute(h, missing);
@@ -171,17 +168,16 @@ export function builderTopUp(
     // If nobody is overpaid any more once all is freed, nothing has to be held.
     const least = toRecover(compute(0n, missing)) === 0n ? 0n : lowest(-1n, start, enough);
     const best = compute(least, missing);
-    const morePay = earned(best) - earned(result);
-    if (morePay >= worthARun) {
+    if (earned(best) - earned(result) >= worthARun) {
       const rounded = min(start, ((least + worthARun - 1n) / worthARun) * worthARun);
       const held = isShort(best) ? rounded : max(least, toRecover(best));
-      overpaid = { ...topUp(missing, held), tooLow: missing === 0n && held - next >= small, morePay };
+      overpaid = { ...topUp(missing, held), tooLow: missing === 0n && held - next >= small, morePay: earned(compute(held, missing)) - earned(result) };
     }
   }
   // Nothing to gain now, but a line that is too high would also swallow a later top-up for regular pay.
   if (overpaid === undefined && next - excess >= small) {
-    const fromPeriod = holds.every((h) => h === highest && h >= excess) ? first : period + 1;
-    overpaid = { amount: 0n, hold: { fromPeriod, amount: excess }, tooLow: false, morePay: 0n };
+    const lowersAll = openPeriods(result).every((_, i) => heldIn(payroll, first + i) >= excess);
+    overpaid = { amount: 0n, hold: { fromPeriod: lowersAll ? first : period + 1, amount: excess }, tooLow: false, morePay: 0n };
   }
   if (!isShort(result)) return { overpaid, regularPay: undefined };
 
@@ -217,6 +213,35 @@ const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 /** The payroll file's holds with `hold` in place of any from its period on. */
 export function holdFrom(payroll: Payroll, hold: Hold): Hold[] {
   return [...payroll.heldForOverpaid.filter((h) => h.fromPeriod < hold.fromPeriod), hold];
+}
+
+/**
+ * Stops at `heldForOverpaid` lines that can only be a mistake. `posted` is the payroll file that the root on-chain was made
+ * with, if that is known.
+ *
+ * Holding more in a period that has a root would lower pay that was posted. So would holding less, if a later period has
+ * a root too: that one may have paid out the money. In the last period with a root, holding less corrects a mistake. Lines
+ * that fall between two periods without a root would keep money from the first and give it to the second, though the oldest
+ * period is paid first.
+ */
+export function checkHolds(payroll: Payroll, posted: Payroll | undefined, closed: number, period: number): void {
+  for (let p = 1; p <= period; ++p) {
+    const held = heldIn(payroll, p);
+    const before = p <= closed ? heldIn(posted ?? payroll, p) : heldIn(payroll, p - 1);
+    if (held > before ? p <= closed : held < before && p < closed) {
+      throw new Error(
+        `payroll: heldForOverpaid is ${formatUnits(held, 6)} for period ${p}, but was ${formatUnits(before, 6)} when its root was ` +
+          `posted. That can lower pay that was already posted. Leave period ${p} as it was, and start the new line at ` +
+          `period ${closed + 1}`,
+      );
+    }
+    if (p > closed + 1 && held < before) {
+      throw new Error(
+        `payroll: heldForOverpaid falls from ${formatUnits(before, 6)} to ${formatUnits(held, 6)} in period ${p}, but period ` +
+          `${p - 1} has no root yet. Use one amount from period ${closed + 1} on, the highest one. The report says if it can be lower`,
+      );
+    }
+  }
 }
 
 /** The last period the Builder Pool has a root for, or 0. */

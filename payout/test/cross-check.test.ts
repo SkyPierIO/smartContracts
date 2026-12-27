@@ -43,7 +43,7 @@ function history(seed: number, periods: number) {
   const postRoot = (pool: number, time: number, period: number) => {
     // Now and then the Safe types a period end that isn't one.
     const right = calendar.endTime(period);
-    const off = [-1, 1, -6 * 86_400, 6 * 86_400, 9 * 86_400][time % 20] ?? 0;
+    const off = [-1, 1, -6 * 86_400, 6 * 86_400, 9 * 86_400, 7 * 86_400, -7 * 86_400][time % 20] ?? 0;
     const typed = Math.min(right + off, time);
     const data = [uint(1), uint(1), uint(typed)].map((x) => x.slice(2)).join("");
     emit(POOL, time, [topic("MerkleRootSet(uint8 indexed, bytes32, uint256, uint48)"), uint(pool)], `0x${data}`);

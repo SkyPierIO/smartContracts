@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -304,6 +304,22 @@ test("the command stops when it can't trust what it reads", async () => {
     assert.match(stderr, problem);
     assert.equal(existsSync(join(folder, "x")), false);
   }
+  // A line for a period that has a root would lower its pay.
+  const late = { ...files, payroll: payrollText([], undefined, [{ fromPeriod: 2, usdc: "5" }]) };
+  const { status, stderr } = payout("x", 2, late, third);
+  assert.equal(status, 1);
+  assert.match(stderr, /heldForOverpaid is 5 for period 2, but was 0 when its root was posted.*start the new line at period 3/);
+  assert.equal(existsSync(join(folder, "x")), false);
+  // A period end that was typed wrong doesn't make it another folder.
+  const typo = join(folder, "typo");
+  cpSync(join(folder, "third"), typo, { recursive: true });
+  const result = JSON.parse(readFileSync(join(typo, "result.json"), "utf8"));
+  result.pools.builder.tree.periodEnd -= 1;
+  writeFileSync(join(typo, "result.json"), JSON.stringify(result));
+  assert.match(payout("x", 2, late, ["--previous", typo]).stderr, /heldForOverpaid is 5 for period 2/);
+  // The folder of another run says nothing about the root on-chain, so its lines aren't compared.
+  const wrong = payout("other", 2, late, ["--previous", join(folder, "first")]);
+  assert.match(wrong.stderr, /nothing from this run may be posted/);
 });
 
 test("pay data inside this public repo is refused, and an RPC address is never shown", () => {
