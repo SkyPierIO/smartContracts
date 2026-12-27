@@ -1,6 +1,6 @@
 /** Reads the contracts' logs up to the last finalized block, and checks the result against the contracts' own views. */
 import type { Hex, PublicClient } from "viem";
-import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, getAddress, parseAbi } from "viem";
+import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, getAddress, parseAbi, toEventSelector } from "viem";
 
 import { formatTime } from "./calendar.ts";
 import type { PayoutEvent, PoolName, RawLog } from "./events.ts";
@@ -72,11 +72,7 @@ export async function readChain(
     );
   }
 
-  // Each contract logs its own setup when it is deployed.
-  for (const name of ["paymentPool", "skypierVPN"] as const) {
-    if (found.some((log) => getAddress(log.address) === config[name])) continue;
-    throw new Error(`no events of ${name} since block ${config.fromBlock}. fromBlock must be the block it was deployed in, or earlier`);
-  }
+  checkSetup(found, config);
 
   const times = new Map<number, number>();
   for (const number of new Set(found.map((log) => Number(log.blockNumber)))) {
@@ -94,6 +90,24 @@ export async function readChain(
     };
   });
   return { chainId, block, logs };
+}
+
+const INITIALIZED = toEventSelector("Initialized(uint64)");
+
+/**
+ * Each contract logs its own setup once, as version 1, when it is deployed. An upgrade logs a higher version. If the
+ * setup is missing, the first operators can be missing too. Nothing else would show that, and the others would get their pay.
+ */
+export function checkSetup(logs: Pick<RawLog, "address" | "topics" | "data">[], config: Pick<Config, "paymentPool" | "skypierVPN" | "fromBlock">): void {
+  for (const name of ["paymentPool", "skypierVPN"] as const) {
+    const isSetup = ({ address, topics, data }: (typeof logs)[number]) =>
+      getAddress(address) === config[name] && topics[0] === INITIALIZED && BigInt(data) === 1n;
+    if (logs.some(isSetup)) continue;
+    throw new Error(
+      `no setup event of ${name} since block ${config.fromBlock}. fromBlock must be the block it was deployed in, or earlier. ` +
+        "If it is, the RPC left out the event: use another provider",
+    );
+  }
 }
 
 /** Finds a wrong address in the config before the long read. */

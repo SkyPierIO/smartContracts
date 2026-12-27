@@ -4,9 +4,10 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { Address, Hex } from "viem";
-import { decodeFunctionData, encodeAbiParameters, keccak256, parseAbi, parseAbiParameters, toFunctionSelector, zeroAddress } from "viem";
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, keccak256, parseAbi, parseAbiParameters, toFunctionSelector, toHex, zeroAddress } from "viem";
 
 import type { PostedRoot } from "../src/chain.ts";
+import { checkSetup } from "../src/chain.ts";
 import { claimFiles } from "../src/claims.ts";
 import type { PayoutEvent } from "../src/events.ts";
 import type { Payroll } from "../src/files.ts";
@@ -289,7 +290,7 @@ function reportInput(period: number, events: PayoutEvent[], people: TestPerson[]
     paused: false,
     pauseFirst: undefined,
     topUp: topUpFor(period, events, people),
-    staffAccounts: people.flatMap((p) => p.account ?? p.accounts?.map((a) => a.account as Address) ?? []),
+    people: parsePayroll(payrollText(people), calendar).people,
     changes:
       previousPeople &&
       changesSince(
@@ -892,6 +893,66 @@ test("the report lists an overpaid staff account, the amount to recover, the not
   assert.match(text, /notice the law requires/);
   assert.match(text, /approve PaymentPool to spend 200000000 .*fundPool with pool 1 and 200000000 base units.*`\{ "fromPeriod": 2, "usdc": "200\.000000" \}`/);
   assert.match(text, /\*\*Nothing from this run\.\*\* The Safe must top up first/);
+});
+
+test("the report warns when an overpaid wallet is replaced, because nothing is taken from the new one", () => {
+  // ANA was at level 2.000 by mistake and claimed 2,880 for period 1. At level 1.000 she earned 1,440, the same each period.
+  const events = [payment(at(1, 2), 0n, USDC(1_440)), claimed(at(2, 1), "builder", ANA, USDC(2_880)), topUp(at(3, 1), "builder", USDC(9_000))];
+  const wallets = (...accounts: [number, Address][]) => ({ accounts: accounts.map(([fromPeriod, account]) => ({ fromPeriod, account })) });
+  const found = (people: TestPerson[], more: PayoutEvent[] = []) => {
+    const all = warnings(reportInput(1, [...events, ...more], people));
+    return { nextPay: all.some((w) => /comes out of their next pay/.test(w)), gone: all.filter((w) => /won't come back by itself/.test(w)) };
+  };
+  // Not replaced; or the overpaid wallet is the one in use, also after a change and back; or it isn't in the file.
+  for (const person of [wallets([1, ANA]), wallets([1, ANA], [2, BEN], [4, ANA]), wallets([1, CAM], [2, ANA]), wallets([1, BEN])]) {
+    assert.deepEqual(found([person]), { nextPay: true, gone: [] });
+  }
+  // Replaced from the next period on: her next pay goes to BEN.
+  const replaced = found([wallets([1, ANA], [2, BEN])]);
+  assert.equal(replaced.nextPay, false);
+  assert.equal(replaced.gone.length, 1);
+  assert.match(replaced.gone[0] ?? "", new RegExp(`${ANA} still has 1,440\\.000000 USDC to recover\\. From period 2 on .* goes to ${BEN}`));
+  // Replaced later: her next pay still goes to ANA. After two changes, the first one counts.
+  const later = found([wallets([1, ANA], [3, BEN], [5, CAM])]);
+  assert.equal(later.nextPay, true);
+  assert.match(later.gone[0] ?? "", new RegExp(`From period 3 on .* goes to ${BEN}`));
+  // Someone else who is overpaid as well still pays it back.
+  const both = found([wallets([1, ANA], [2, BEN]), wallets([1, CAM])], [claimed(at(2, 1), "builder", CAM, USDC(2_000))]);
+  assert.equal(both.nextPay, true);
+  assert.equal(both.gone.length, 1);
+  // A new wallet alone is no reason to warn.
+  assert.deepEqual(warnings(reportInput(1, [payment(at(1, 2), 0n, USDC(2_880))], [wallets([1, ANA], [2, BEN])])).filter((w) => w.includes(BEN)), []);
+
+  // What the warning says is true: the new wallet gets full pay. If it starts later, as advised, the old one pays all back.
+  const pay = [1, 2, 3].map((period) => payment(at(period, 2), 0n, USDC(1_440)));
+  const all = [...pay, claimed(at(2, 1), "builder", ANA, USDC(2_880))];
+  const accounts = (change: number) => run(3, all, { people: [wallets([1, ANA], [change, BEN])] }).pools.builder.accounts;
+  const amounts = (change: number) => accounts(change).map((a) => [a.account, a.cumulative, a.toRecover]);
+  assert.deepEqual(amounts(2), [[ANA, USDC(2_880), USDC(1_440)], [BEN, USDC(2_880), 0n]]);
+  assert.deepEqual(amounts(3), [[ANA, USDC(2_880), 0n], [BEN, USDC(1_440), 0n]]);
+});
+
+test("a setup event of either contract that is missing stops the script", () => {
+  const contracts = { paymentPool: ANA, skypierVPN: BEN, fromBlock: 7 };
+  const [topic] = encodeEventTopics({ abi: parseAbi(["event Initialized(uint64 version)"]) });
+  const log = (address: Address, version?: number) => ({
+    address,
+    topics: [version === undefined ? node(1) : (topic as Hex)],
+    data: toHex(version ?? 1, { size: 32 }),
+  });
+  const setup = [log(ANA, 1), log(BEN, 1)];
+  checkSetup(setup, contracts);
+  checkSetup([...setup, log(ANA, 2), log(BEN)], contracts); // Upgraded later, and other events
+  const pool = /no setup event of paymentPool since block 7\. fromBlock must be the block it was deployed in, or earlier/;
+  for (const [logs, problem] of [
+    [[], pool],
+    [[log(ANA), log(BEN, 1)], pool], // Other events of the contract are not enough,
+    [[log(ANA, 2), log(BEN, 1)], pool], // nor is an upgrade,
+    [[log(CAM, 1), log(BEN, 1)], pool], // nor another contract's setup.
+    [[log(ANA, 1), log(BEN), log(BEN, 2)], /no setup event of skypierVPN since block 7/],
+  ] as const) {
+    assert.throws(() => checkSetup([...logs], contracts), problem);
+  }
 });
 
 test("the Network Pool can be short too: the report says how much the Safe must add", () => {

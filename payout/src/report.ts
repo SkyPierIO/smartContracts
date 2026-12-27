@@ -7,7 +7,7 @@ import { formatDay, formatTime } from "./calendar.ts";
 import type { ChainData, PostedRoot } from "./chain.ts";
 import type { PoolName } from "./events.ts";
 import { POOLS } from "./events.ts";
-import type { Config } from "./files.ts";
+import type { Config, Person, Wallet } from "./files.ts";
 import { loweredList } from "./pause.ts";
 import type { BuilderTopUp, Cover, Payout, PeriodResult, TopUp } from "./payout.ts";
 import type { Changes } from "./previous.ts";
@@ -29,8 +29,8 @@ export type ReportInput = {
   /** Set if this payout may only be calculated while PaymentPool is paused, and it wasn't: why. */
   pauseFirst: string | undefined;
   topUp: BuilderTopUp;
-  /** Every wallet in the payroll file, past and present. */
-  staffAccounts: Address[];
+  /** Everyone in the payroll file, past and present. */
+  people: Person[];
   /** Undefined if no previous payout was given. */
   changes: Changes | undefined;
 };
@@ -70,12 +70,13 @@ export function writeReport(input: ReportInput): string {
   ].join("\n\n") + "\n";
 }
 
-export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, staffAccounts, changes }: ReportInput): string[] {
+export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, people, changes }: ReportInput): string[] {
   const found: string[] = [];
   const before = [
     ...payout.pools.builder.accounts.filter((a) => a.claimed > 0n).map((a) => a.account),
     ...(changes?.staffAccounts ?? []),
   ];
+  const staffAccounts = people.flatMap((p) => p.accounts.map((a) => a.account));
   const missing = [...new Set(before)].filter((account) => !staffAccounts.includes(account));
   if (missing.length > 0) {
     found.push(
@@ -167,13 +168,34 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         "the same Safe transaction as the roots, after them.",
     );
   }
-  if (payout.pools.builder.accounts.some((a) => a.toRecover > 0n)) {
+  const overpaidStaff = payout.pools.builder.accounts
+    .filter((a) => a.toRecover > 0n)
+    .map((a) => ({ ...a, replacedBy: replacement(people, a.account) }));
+  for (const { account, toRecover, replacedBy } of overpaidStaff) {
+    if (replacedBy === undefined) continue;
+    const { fromPeriod, account: next } = replacedBy;
+    found.push(
+      `**Check when the new wallet starts:** ${account} still has ${usdc(toRecover)} USDC to recover. From period ` +
+        `${fromPeriod} on this person's pay goes to ${next}, and nothing is taken out of that, so what is left by then won't ` +
+        `come back by itself. If the old wallet still works and period ${fromPeriod} has no root yet, let the new one start ` +
+        "after all is paid back: change its `fromPeriod` and run the script again. Otherwise agree with the other admin and " +
+        "the person how to settle it.",
+    );
+  }
+  const nextPeriod = payout.periods.length + 1;
+  if (overpaidStaff.some(({ replacedBy }) => replacedBy === undefined || replacedBy.fromPeriod > nextPeriod)) {
     found.push(
       "A staff account has claimed more than it earned. Before the difference comes out of their next pay, give them " +
         "the notice the law requires.",
     );
   }
   return found;
+}
+
+/** The wallet that takes over from `account` for good, or undefined if its owner's pay still goes to it in the end. */
+function replacement(people: Person[], account: Address): Wallet | undefined {
+  const wallets = people.find((p) => p.accounts.some((a) => a.account === account))?.accounts ?? [];
+  return wallets[wallets.findLastIndex((a) => a.account === account) + 1];
 }
 
 /** What to do about overpaid accounts and unpaid regular pay in the Builder Pool. */

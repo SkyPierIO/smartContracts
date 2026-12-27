@@ -37,6 +37,7 @@ const anvil = spawn("anvil", [
 let safe: Address, ana: Address, ben: Address, cam: Address, client: Address, validator: Address;
 let usdc: Address, token: Address, pool: Address, vpn: Address;
 let deployedAt: number;
+let setUpAt: number;
 let camNode: Hex;
 
 function artifact(name: string): { abi: Abi; bytecode: { object: Hex } } {
@@ -185,6 +186,7 @@ before(async () => {
   pool = await deployProxy("PaymentPool", [safe, usdc, token, ...settings]);
   vpn = await deployProxy("SkypierVPN", [safe]);
   deployedAt = 1;
+  setUpAt = Number(await chain.getBlockNumber({ cacheTime: 0 }));
   for (const operator of [ana, ben]) await send(safe, vpnContract(), "grantRole", [role("OPERATOR_ROLE"), operator]);
   await send(safe, vpnContract(), "grantRole", [role("VALIDATOR_ROLE"), validator]);
   for (const account of [client, safe]) {
@@ -283,6 +285,12 @@ test("the command stops when it can't trust what it reads", async () => {
   const third = ["--previous", join(folder, "third")];
   const latest = Number(await chain.getBlockNumber({ cacheTime: 0 }));
   mkdirSync(join(folder, "only-a-report"));
+  // A folder of a payout that read one event more than there is now.
+  const more = join(folder, "more");
+  cpSync(join(folder, "third"), more, { recursive: true });
+  const read = JSON.parse(readFileSync(join(more, "chain.json"), "utf8"));
+  read.logs.push({ ...read.logs[0], blockNumber: 1 });
+  writeFileSync(join(more, "chain.json"), JSON.stringify(read));
   const stops: [string, RegExp, ...[number, string[], Record<string, unknown>?]][] = [
     ["first", /first exists already\. Give every run a new folder/, 2, third],
     ["no/parent", /the folder .*no doesn't exist/, 2, third],
@@ -293,10 +301,10 @@ test("the command stops when it can't trust what it reads", async () => {
     ["x", /paymentPool is .* but the --previous payout used/, 2, third, { paymentPool: vpn, skypierVPN: pool }],
     ["x", /there is no PaymentPool at/, 2, [], { paymentPool: vpn, skypierVPN: pool }],
     ["x", /there is no SkypierVPN at/, 2, [], { skypierVPN: ana }],
-    ["x", /no events of paymentPool since block/, 2, third, { fromBlock: latest + 1 }],
-    // Starting after the first payment misses events that the previous payout read. Without that folder, they show too.
-    ["x", /events that the previous payout read are missing.*\. Either fromBlock is too late/, 2, third, { fromBlock: latest - 25 }],
-    ["x", /fromBlock is too late/, 2, [], { fromBlock: latest - 25 }],
+    ["x", /no setup event of paymentPool since block/, 2, third, { fromBlock: latest + 1 }],
+    // One block after the contracts were set up is too late already, though every later event is there.
+    ["x", /no setup event of paymentPool since block/, 2, third, { fromBlock: setUpAt + 1 }],
+    ["x", /1 events that the previous payout read are missing, the first from block 1\./, 2, ["--previous", more]],
   ];
   for (const [name, problem, period, flags, config] of stops) {
     const { status, stderr } = payout(name, period, files, flags, config);
@@ -505,4 +513,7 @@ test("a correction leaves nobody with anything: an empty root ends the claims un
   await finalize(at(7, 1, 2_400));
   const late = payout("late", 1, fixed, ["--previous", right.out], config);
   assert.match(late.stderr, /That period end was typed too late\. The payout of period 2 replaces it/);
+  // The contract refuses the right one now, but takes the folder's root and total with the late one.
+  await assert.rejects(chain.simulateContract({ address: pool, abi: artifact("PaymentPool").abi, functionName: "setMerkleRoot", account: safe, args: [tree.pool, tree.root, tree.totalCumulative, tree.periodEnd] }), /PeriodEndBeforeLast/);
+  await setRoot({ ...tree, periodEnd: tree.periodEnd + 1_200 });
 });

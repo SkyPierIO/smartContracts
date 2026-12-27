@@ -92,7 +92,7 @@ async function main(): Promise<void> {
     paused,
     pauseFirst,
     topUp,
-    staffAccounts: payroll.people.flatMap((p) => p.accounts.map((a) => a.account)),
+    people: payroll.people,
     changes,
   });
 

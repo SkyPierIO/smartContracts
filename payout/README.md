@@ -39,6 +39,7 @@ Then:
    - If the roots differ, look at "Read up to finalized block" in both reports first: a top-up or a claim in between can change them. Both run again, at about the same time. If they still differ, post nothing and find out why.
 3. The Safe calls `setMerkleRoot` for each pool with the values in the report, **both in one transaction**. If you want to cover a shortfall, top up first, run again, and then post both. Before signing, the second admin compares what the Safe shows with their own report.
 4. Once that is in a finalized block, run the script again into a new folder, with `--previous` set to the folder you just posted. The report must say "Everything was posted right". If money arrived between your run and the posting, it says "The previous folder was posted right" and gives new roots: post those too, or leave the difference to the next payout. If a value was copied wrong or a root is missing, it says that what is on-chain isn't what the folder says. Post that folder's values again.
+   If the script stops because the period end was typed too late, the contract refuses the right one from then on, and the script can't check this period any more. Compare `root` and `totalCumulative` on-chain with the folder's report by hand. If one is wrong, post both again **with the late period end that is on-chain**. Then go on with step 5. The next payout puts the period end right; its report still names the late one, which is expected. Until then, the script can't correct this period: if someone can claim too much, pause `PaymentPool` and wait for it.
 5. Send each person their own file from `claims/` in the posted folder, privately. Never send the whole folder, `result.json` or the report.
 6. Commit the posted folder to the private repo, and only that one. The next payout needs it.
 
@@ -93,7 +94,7 @@ Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds
 
 **Payroll file**
 
-- `accounts`: the wallet that earns the pay, with the period it applies from. For a new wallet, add an entry. **Never edit or replace an old one:** the new wallet would then be owed all past pay again. Pay from before the change stays with the old wallet. Write addresses with their capital letters, the way a wallet shows them: they hold a checksum that catches typing mistakes.
+- `accounts`: the wallet that earns the pay, with the period it applies from. For a new wallet, add an entry. **Never edit or replace an old one:** the new wallet would then be owed all past pay again. Pay from before the change stays with the old wallet, and so does an overpayment: nothing is taken out of the new wallet's pay. So if the old wallet still works, let the new one start after all is paid back. The report warns about this. Write addresses with their capital letters, the way a wallet shows them: they hold a checksum that catches typing mistakes.
 - `startDate`, `departure.date`: both are paid days.
 - `departure.type`: `voluntary`, `layoff` or `for cause`.
 - `terms`, `baseRates`: the full history. Each entry applies from the start of `fromPeriod` until the next entry. For a raise approved during period 2, add an entry with `"fromPeriod": 3`. Never edit an old entry, except to correct a mistake: that changes past pay.
@@ -107,7 +108,7 @@ Every run reads all blocks since `fromBlock`. Base makes a block every 2 seconds
 
 It starts from period 1 on every run, so correcting a file also corrects past periods and the lifetime totals.
 
-1. Read all logs up to the last finalized block. Stop if an event that the previous payout read is missing, if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
+1. Read all logs up to the last finalized block. Stop if a contract's setup or an event that the previous payout read is missing, if they don't add up to what the contracts themselves report (money received and claimed, roots, each node's status and times, who is approved), or if they contain a step the contracts don't allow.
 2. Count each operator account's days. A day counts if, when it ends, the account has an operational node that wasn't dormant that day.
 3. Work out each period's Network Pool shares, then its Builder Pool regular pay and bonuses.
 4. Add up each account's lifetime earnings. If it has claimed more than that, use what it claimed, and list the difference to recover. If nobody has ever earned anything from a pool, there is no root to post. If a root was already posted by mistake, the script makes an empty one that replaces it, because the old one would keep paying.
