@@ -93,7 +93,8 @@ function regularPay(perHour: bigint, term: Term, covered: number): bigint {
   );
 }
 
-function lastPaidDay({ departure }: Person): number {
+/** Infinity for someone who is still here. */
+export function lastPaidDay({ departure }: Person): number {
   if (departure === undefined) return Infinity;
   return departure.type === "layoff" ? departure.day + LAYOFF_DAYS : departure.day;
 }

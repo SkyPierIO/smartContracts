@@ -6,7 +6,7 @@ import type { Calendar } from "./calendar.ts";
 import type { ChainData, PostedRoot } from "./chain.ts";
 import { lastRoot } from "./chain.ts";
 import type { PayoutEvent, PoolName } from "./events.ts";
-import type { Payout } from "./payout.ts";
+import type { ClaimedPay, Payout } from "./payout.ts";
 import { closedThrough } from "./payout.ts";
 
 /** A payout folder's files, as text. */
@@ -40,7 +40,9 @@ export type Changes = {
   coveredThrough: number;
   /** Every wallet in the previous payroll file. */
   staffAccounts: Address[];
-  /** Amounts for periods that were already paid and are now different. */
+  /** What each period paid each account, by the previous payout. */
+  paid: Record<PoolName, Map<Address, bigint>[]>;
+  /** Amounts of the previous payout that are now different. */
   pastAmounts: { pool: PoolName; period: number; account: Address; before: bigint; now: bigint }[];
   /**
    * Accounts that can still claim more under the previous root than under the new one. The new amount is never below
@@ -74,15 +76,24 @@ export function checkNoneLost(previous: Pick<Previous, "chain">, now: ChainData)
 }
 
 /**
- * The last period each pool has paid. The previous folder says it exactly if its root is the one on-chain. Otherwise the
- * period end does, which someone typed by hand.
+ * Which pay an account's claims were for, the oldest first. If the previous folder's root is on-chain, that folder's amounts
+ * say it exactly, also what an earlier payout has taken back already. Otherwise it is every period up to the root of the
+ * last claim, by its period end. That can count money again that was taken back before: rather one notice too many.
  */
-export function paidThrough(events: PayoutEvent[], calendar: Calendar, changes: Changes | undefined): Record<PoolName, number> {
-  const last = (pool: PoolName) =>
-    changes !== undefined && changes.toPost[pool]?.root === lastRoot(events, pool)?.root
-      ? changes.coveredThrough
-      : closedThrough(events, calendar, pool);
-  return { network: last("network"), builder: last("builder") };
+export function claimedPay(events: PayoutEvent[], calendar: Calendar, changes: Changes | undefined) {
+  return (pool: PoolName, account: Address, claimed: bigint): ClaimedPay => {
+    if (changes === undefined || changes.toPost[pool]?.root !== lastRoot(events, pool)?.root) {
+      const last = events.findLastIndex((e) => e.name === "claimed" && e.pool === pool && e.account === account);
+      return { periods: closedThrough(events.slice(0, last), calendar, pool), rest: 0n };
+    }
+    let rest = claimed;
+    for (const [i, paid] of changes.paid[pool].entries()) {
+      const amount = paid.get(account) ?? 0n;
+      if (rest < amount) return { periods: i, rest };
+      rest -= amount;
+    }
+    return { periods: changes.paid[pool].length, rest: 0n };
+  };
 }
 
 export function changesSince(previous: Omit<Previous, "chain">, payout: Payout, files: Inputs): Changes {
@@ -93,6 +104,7 @@ export function changesSince(previous: Omit<Previous, "chain">, payout: Payout, 
     const tree = earlier.pools[pool].tree;
     return tree && { root: tree.root, total: BigInt(tree.totalCumulative), periodEnd: tree.periodEnd };
   };
+  const paid = (pool: PoolName) => earlier.periods.map(({ period }) => amounts(earlier.periods, pool, period));
   return {
     toPost: { network: toPost("network"), builder: toPost("builder") },
     files: [
@@ -106,6 +118,7 @@ export function changesSince(previous: Omit<Previous, "chain">, payout: Payout, 
     staffAccounts: (JSON.parse(previous.payroll) as PayrollFile).people.flatMap((p) =>
       p.accounts.map((a) => getAddress(a.account)),
     ),
+    paid: { network: paid("network"), builder: paid("builder") },
     pastAmounts: pools.flatMap((pool) =>
       earlier.periods.flatMap(({ period }) => {
         const before = amounts(earlier.periods, pool, period);

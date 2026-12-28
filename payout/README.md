@@ -24,14 +24,14 @@ python3 check/recalculate.py ../../private/period-3
 ```
 
 - `--period`: the period to pay. It must be over, and its last block must be final.
-- `--previous`: the folder of the last period's final run, also if there was nothing to post. When correcting a payout, the folder that was posted last. The report lists what changed since then. Leave it out only for the very first run.
+- `--previous`: the folder of the last period's final run, also if there was nothing to post. Not an earlier run of this period that wasn't posted. When correcting a payout, the folder that was posted last. The report lists what changed since then. Leave it out only for the very first payout.
 - `--out`: a new folder. The script never overwrites one.
 
 **Before you run it:** changes to the payroll file and the dormancy list go through the private repo, and the other admin approves each one there. The report gives the SHA-256 of both files; `sha256sum <file>` (`shasum -a 256 <file>` on a Mac) shows whether you both have the same version.
 
 Then:
 
-1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, staff who must get a notice first because this payout takes back what they claimed too much, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. Do it before you post, or not at all if the report says that it can wait. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder.
+1. Read `report.md`. "Read this before signing" lists shortfalls, top-ups, changed past amounts, staff who must get a notice first because this payout takes back what they claimed too much, overpaid people whose pay ends, and anyone or any day missing from the input files. If the Builder Pool needs money, it can give two ways to top up: choose one, never both. Do it before you post, or not at all if the report says that it can wait. After a top-up or a pause, wait until it is in a finalized block (about 20 minutes on Base), then run the script again into a new folder, with the same `--previous`.
    If the report says "Nothing from this run", the Safe must top up or the payroll file must hold more first.
    If the script stops with "nothing from this run may be posted", its folder holds only `report.md`, which says what to do. See "Fix a payout that was wrong".
 2. The second admin runs both commands too, **with another RPC provider** (see "Limits" for why), and compares the roots.
@@ -57,7 +57,7 @@ Correct the input file, then run the script for **the latest period that was pos
 
 If the correction lowers what anyone can claim, the script refuses it until `PaymentPool` is paused. Until the new root is posted, people can still claim the old amount. A claim the script hasn't seen would take money that is owed to others. The order is:
 
-1. Read the refused run's `report.md` and check that the correction is right. **Pausing also stops client payments.**
+1. Read the refused run's `report.md` and check that the correction is right. If it says "Give notice before you pause", do that first: **a pause also stops client payments**, so don't wait for a notice during one.
 2. The Safe pauses `PaymentPool`. Wait until that is in a finalized block, then run the script again.
 3. If the report asks for a top-up, the Safe adds it. Wait again, then run the script again.
 4. The Safe posts the roots and unpauses, in that order, in one transaction.
@@ -146,6 +146,8 @@ Where the spec leaves a detail open, the script does this:
 - **Reading gets slower as events add up.** Every block with an event costs one request, on every run: about 13 minutes for 10,000 blocks at 80 ms each. Anyone can add such events cheaply with `fundPool`. That can't change a payout, but it can delay it. From about 1.1 million events on it stops every payout, because `chain.json` gets too large to write, until the script is changed. Solve this before mainnet.
 - **A new rule must keep the old one for earlier periods.** Every run recalculates all periods, so changing a rule in place changes past pay.
 - **A claim file gives a small hint about someone else.** Its proof can hold a hash of the lifetime amount of one other account, or of two if the pool has an odd number of accounts. Someone who knows such a wallet can find the amount by trying numbers, in a small team within seconds. Claims are public anyway, so this only matters for amounts not claimed yet.
+- **A payout can't leave a recovery for later.** What someone claimed too much always comes out of their next pay. So if one person hasn't had the notice yet, everyone's payout waits.
+- **An overpaid person whose pay has ended** pays nothing back by itself, and neither does an old wallet that earns nothing any more. The report says so; the admins and the person must settle it.
 - **Network Pool leftovers and top-ups** are never shared out in the MVP.
 
 ## Tests

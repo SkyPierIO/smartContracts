@@ -256,29 +256,40 @@ export type Overpaid = {
   pool: PoolName;
   account: Address;
   claimed: bigint;
-  /** Earned in the periods that were paid already. */
+  /** What the pay it claimed is worth now. */
   earned: bigint;
-  /** What this payout takes out of the account's pay. With `toRecover`, all that it has claimed too much. */
+  /** What this payout takes out of the account's other pay. With `toRecover`, all that it has claimed too much. */
   taken: bigint;
   toRecover: bigint;
 };
 
+/** Which pay a claim was for: all of the first `periods` periods, and `rest` of the one after them. */
+export type ClaimedPay = { periods: number; rest: bigint };
+
 /**
- * Everyone who has claimed more than they earned in the periods that were paid already. What is left to recover after this
- * payout doesn't show that: the pay for the new period can cover the excess in one go.
+ * Everyone who has claimed more than that pay is worth now. What is left to recover after this payout doesn't show that:
+ * pay the account hasn't claimed yet, posted already or new, can cover the excess in one go.
  */
-export function overpaidAccounts({ periods, pools }: Payout, paidThrough: Record<PoolName, number>): Overpaid[] {
+export function overpaidAccounts(
+  { periods, pools }: Payout,
+  claimedPay: (pool: PoolName, account: Address, claimed: bigint) => ClaimedPay,
+): Overpaid[] {
   const pay = {
-    network: ({ network }: PeriodResult) => network.accounts.map((a) => ({ account: a.account, amount: a.share })),
-    builder: ({ builder }: PeriodResult) => builder.people.map((p) => ({ account: p.account, amount: p.regular + p.bonus })),
+    network: (p: PeriodResult | undefined, account: Address) => p?.network.accounts.find((a) => a.account === account)?.share,
+    builder: (p: PeriodResult | undefined, account: Address) => {
+      const found = p?.builder.people.find((a) => a.account === account);
+      return found && found.regular + found.bonus;
+    },
   };
-  return (["network", "builder"] as const).flatMap((pool) => {
-    const paid = periods.slice(0, paidThrough[pool]).flatMap(pay[pool]);
-    return pools[pool].accounts.flatMap(({ account, claimed, toRecover }) => {
-      const earned = sum(paid.filter((p) => p.account === account).map((p) => p.amount));
+  return (["network", "builder"] as const).flatMap((pool) =>
+    pools[pool].accounts.flatMap(({ account, claimed, toRecover }) => {
+      if (claimed === 0n) return [];
+      const { periods: whole, rest } = claimedPay(pool, account, claimed);
+      const earned =
+        sum(periods.slice(0, whole).map((p) => pay[pool](p, account) ?? 0n)) + min(rest, pay[pool](periods[whole], account) ?? 0n);
       return claimed > earned ? [{ pool, account, claimed, earned, taken: claimed - earned - toRecover, toRecover }] : [];
-    });
-  });
+    }),
+  );
 }
 
 /**

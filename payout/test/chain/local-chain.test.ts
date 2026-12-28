@@ -252,7 +252,7 @@ test("two periods and a correction, from payments to claims", async () => {
   await finalize(at(3, 1, 600));
   const files = { payroll: staff({ date: date(2, 5), type: "voluntary" }), dormancy: dormancyText(dormant) };
   const second = goodPayout("second", 2, files, ["--previous", first.out]);
-  assert.doesNotMatch(second.report, /doesn't match|already paid have changed/);
+  assert.doesNotMatch(second.report, /doesn't match|gave for its periods have changed/);
   await post(second.result);
   assert.equal(await claim(second, ana), USDC(300)); // 350 x 12 / 14
   assert.equal(await claim(second, ben), USDC(50)); // 350 x 2 / 14
@@ -265,7 +265,7 @@ test("two periods and a correction, from payments to claims", async () => {
   const fixed = { payroll: staff({ date: date(2, 6), type: "voluntary" }), dormancy: dormancyText([...dormant, ...more]) };
   const third = goodPayout("third", 2, fixed, ["--previous", second.out]);
   assert.match(third.report, new RegExp(`${ana} \\| 650.000000 \\| 475.000000 \\| 0.000000 \\| 175.000000`, "i"));
-  assert.match(third.report, /already paid have changed/);
+  assert.match(third.report, /gave for its periods have changed/);
   await post(third.result);
   assert.equal(existsSync(claimFile(third.out, ana)), false);
   const { pool: id, claims } = third.result.pools.network.tree;

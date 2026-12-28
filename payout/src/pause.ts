@@ -30,8 +30,9 @@ export function whyPause(
     if (root === changes.toPost[pool]?.root || root === payout.pools[pool].tree?.root) continue;
     return (
       `${TITLES[pool]}: the root on-chain (${root}) isn't the one in the \`--previous\` folder, so nobody can tell ` +
-      "whether this payout lowers an amount. If the root was copied wrong or never posted, post that folder's values. If " +
-      "this is the wrong folder, give the one that was posted last."
+      "whether this payout lowers an amount. If this is the wrong folder, such as an earlier run for this payday that wasn't " +
+      "posted, give the one that was posted last. If the Safe meant to post this folder's root and it was copied wrong or " +
+      "forgotten, post its values."
     );
   }
   if (changes !== undefined && changes.lowered.length > 0) return `This payout lowers ${loweredList(changes)}.`;

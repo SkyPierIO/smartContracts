@@ -1,7 +1,7 @@
 /** The report both admins read before they sign. */
 import type { Address } from "viem";
 
-import { sum } from "./builder.ts";
+import { lastPaidDay, sum } from "./builder.ts";
 import type { Calendar } from "./calendar.ts";
 import { formatDay, formatTime } from "./calendar.ts";
 import type { ChainData, PostedRoot } from "./chain.ts";
@@ -56,7 +56,7 @@ export function writeReport(input: ReportInput): string {
     "## What the Safe posts",
     ...(input.pauseFirst === undefined ? toPostAndAfter(input) : ["**Nothing from this run.**"]),
     "## Overpaid accounts",
-    overpaidTable(input.overpaid),
+    ...overpaidSection(input.overpaid),
     ...periodSections(input),
     "## Changes since the previous payout",
     changesSection(input),
@@ -95,6 +95,10 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         "if each one was a mistake. They are listed below.",
     );
   }
+  const takenFrom = overpaid.filter((a) => a.pool === "builder" && a.taken > 0n);
+  const takesBack =
+    `this payout takes back what staff claimed too much: ${takenFrom.map((a) => `${usdc(a.taken)} USDC from ${a.account}`).join(", ")}. ` +
+    "Each of them must first get the notice the law requires. ";
   if (pauseFirst !== undefined) {
     // Top-ups are left out, because the amounts can still change until the pause.
     return [
@@ -103,14 +107,22 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         'PaymentPool, and run the script again once "Read up to finalized block" above shows a time after the pause. ' +
         "Someone could still claim under the root on-chain now, and this run wouldn't know. Pausing also stops client " +
         "payments.",
+      ...(takenFrom.length > 0
+        ? [
+            `**Give notice before you pause:** as calculated now, ${takesBack}Waiting for that during a pause would stop client ` +
+              "payments and claims all that time. Until the pause, people can still claim amounts that are too high: the next " +
+              "report names anyone who did.",
+          ]
+        : []),
     ];
   }
   const current = payout.periods.at(-1);
   if (current !== undefined && current.builder.shortfall > 0n) {
-    const { shortfall, owed, available } = current.builder;
+    const { shortfall, owed, available, held } = current.builder;
     found.push(
-      `Builder Pool shortfall: ${usdc(shortfall)} USDC. Regular pay owed is ${usdc(owed)}, the pool holds ` +
-        `${usdc(available)}. As calculated here, everyone gets the same percentage and there are no bonuses.` +
+      `Builder Pool shortfall: ${usdc(shortfall)} USDC. Regular pay owed is ${usdc(owed)}, the pool has ` +
+        `${usdc(available)} for it${held > 0n ? `, besides ${usdc(held)} held for overpaid accounts` : ""}. ` +
+        "As calculated here, everyone gets the same percentage and there are no bonuses." +
         (topUp.regularPay === undefined
           ? " This period's first root is already posted, so a top-up now counts for the period it arrives in and " +
             "doesn't change this."
@@ -134,10 +146,16 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
           "a period.",
       );
     }
-    if (changes !== undefined && !sameRoot(changes.toPost[name], root)) {
-      const onChain = root && `root ${root.root}, totalCumulative ${root.total}, periodEnd ${root.periodEnd}`;
+    if (changes !== undefined && root === undefined && changes.toPost[name] !== undefined) {
       found.push(
-        `${TITLES[name]}: what is posted on-chain (${onChain ?? "nothing"}) isn't what the previous payout folder ` +
+        `${TITLES[name]}: no root is on-chain yet, but the previous payout folder has one to post. That is right if you ran ` +
+          "the script again before posting, for example after a top-up. If the Safe did post it, wait until that is in a " +
+          "finalized block, and run the script again.",
+      );
+    } else if (changes !== undefined && root !== undefined && !sameRoot(changes.toPost[name], root)) {
+      const onChain = `root ${root.root}, totalCumulative ${root.total}, periodEnd ${root.periodEnd}`;
+      found.push(
+        `${TITLES[name]}: what is posted on-chain (${onChain}) isn't what the previous payout folder ` +
           "says to post. Either it was posted wrong, or this is the wrong folder and the list of changes below may be " +
           "wrong too.",
       );
@@ -149,18 +167,19 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         ? "**Stop:** a root is already on-chain but no previous payout folder was given. So this report can't show that " +
             "someone is missing from the payroll file, that a file changed or that an amount goes down. Give the folder " +
             "that was posted last. Go on only if it is lost, and keep PaymentPool paused until these roots are posted."
-        : "No previous payout folder was given, which is right only for the very first run. If there was an earlier run, " +
-            "give its folder, also if nothing was posted. Without it, this report can't show that someone is missing " +
+        : "No previous payout folder was given, which is right only for the very first payout. If an earlier period had a " +
+            "run, give its folder, also if nothing was posted. Without it, this report can't show that someone is missing " +
             "from the payroll file or that a file changed.",
     );
   }
   if (changes !== undefined && changes.pastAmounts.length > 0) {
-    found.push("Amounts for periods that were already paid have changed. Check each one below.");
+    found.push("Amounts that the previous payout gave for its periods have changed. Check each one below.");
   }
   if (changes !== undefined && changes.lowered.length > 0) {
     found.push(
       `This payout lowers ${loweredList(changes)}. It was calculated while PaymentPool was paused, so no claim is ` +
-        "missed. **Keep it paused until these roots are posted.**",
+        "missed. **Keep it paused until these roots are posted.** If you unpause first, don't post them: pause and run the " +
+        "script again.",
     );
   }
   if (paused) {
@@ -169,42 +188,56 @@ export function warnings({ calendar, payout, posted, paused, pauseFirst, topUp, 
         "the same Safe transaction as the roots, after them.",
     );
   }
-  const takenFrom = overpaid.filter((a) => a.pool === "builder" && a.taken > 0n);
   if (takenFrom.length > 0) {
     found.push(
-      `**Give notice before you post:** this payout takes back what staff claimed too much: ` +
-        `${takenFrom.map((a) => `${usdc(a.taken)} USDC from ${a.account}`).join(", ")}. ` +
-        "Each of them must first get the notice the law requires. If someone hasn't had it, wait with the posting.",
-    );
-  }
-  const overpaidStaff = overpaid
-    .filter((a) => a.pool === "builder" && a.toRecover > 0n)
-    .map((a) => ({ ...a, replacedBy: replacement(people, a.account) }));
-  for (const { account, toRecover, replacedBy } of overpaidStaff) {
-    if (replacedBy === undefined) continue;
-    const { fromPeriod, account: next } = replacedBy;
-    found.push(
-      `**Check when the new wallet starts:** ${account} still has ${usdc(toRecover)} USDC to recover. From period ` +
-        `${fromPeriod} on this person's pay goes to ${next}, and nothing is taken out of that, so what is left by then won't ` +
-        `come back by itself. If the old wallet still works and period ${fromPeriod} has no root yet, let the new one start ` +
-        "after all is paid back: change its `fromPeriod` and run the script again. Otherwise agree with the other admin and " +
-        "the person how to settle it.",
+      `**Give notice before you post:** ${takesBack}If someone hasn't had it, ` +
+        (paused
+          ? "don't post. If PaymentPool is paused only for this payout, unpause it, and once they have had the notice, pause " +
+            "and run the script again."
+          : "wait with the posting."),
     );
   }
   const nextPeriod = payout.periods.length + 1;
-  if (overpaidStaff.some(({ replacedBy }) => replacedBy === undefined || replacedBy.fromPeriod > nextPeriod)) {
+  const nextPay: Address[] = []; // Overpaid staff wallets that still get pay after this payout.
+  for (const { account, toRecover } of overpaid.filter((a) => a.pool === "builder" && a.toRecover > 0n)) {
+    const person = people.find((p) => p.accounts.some((a) => a.account === account));
+    const lastDay = person === undefined ? -Infinity : lastPaidDay(person);
+    const next = person && replacement(person, account);
+    const left = `${account} still has ${usdc(toRecover)} USDC to recover`;
+    if (next !== undefined && calendar.startDay(next.fromPeriod) <= lastDay) {
+      const { fromPeriod } = next;
+      if (fromPeriod > nextPeriod) nextPay.push(account);
+      found.push(
+        `**Check when the new wallet starts:** ${left}. From period ` +
+          `${fromPeriod} on this person's pay goes to ${next.account}, and nothing is taken out of that, so what is left by then won't ` +
+          `come back by itself. If the old wallet still works and period ${fromPeriod} has no root yet, let the new one start ` +
+          "after all is paid back: change its `fromPeriod` and run the script again. Otherwise agree with the other admin and " +
+          "the person how to settle it.",
+      );
+      continue;
+    }
+    if (lastDay >= calendar.startDay(nextPeriod)) nextPay.push(account);
+    if (lastDay === Infinity) continue;
     found.push(
-      "A staff account has claimed more than it earned. Before the difference comes out of their next pay, give them " +
-        "the notice the law requires.",
+      `**Settle this with the person:** ${left}, but ` +
+        (person === undefined
+          ? "it isn't in the payroll file, so no pay goes to it. That"
+          : `the last paid day ${lastDay < calendar.startDay(nextPeriod) ? "was" : "is"} ${formatDay(lastDay)}. What is left after that`) +
+        " won't come back by itself. Agree with the other admin and the person how to settle it.",
+    );
+  }
+  if (nextPay.length > 0) {
+    found.push(
+      `${nextPay.join(", ")} claimed more than was earned. Before the difference comes out of their next pay, give them the ` +
+        "notice the law requires.",
     );
   }
   return found;
 }
 
 /** The wallet that takes over from `account` for good, or undefined if its owner's pay still goes to it in the end. */
-function replacement(people: Person[], account: Address): Wallet | undefined {
-  const wallets = people.find((p) => p.accounts.some((a) => a.account === account))?.accounts ?? [];
-  return wallets[wallets.findLastIndex((a) => a.account === account) + 1];
+function replacement({ accounts }: Person, account: Address): Wallet | undefined {
+  return accounts[accounts.findLastIndex((a) => a.account === account) + 1];
 }
 
 /** What to do about overpaid accounts and unpaid regular pay in the Builder Pool. */
@@ -236,7 +269,8 @@ function builderMoney({ overpaid: cover, regularPay }: BuilderTopUp, payout: Pay
     found.push(
       (payout.pools.builder.topUpNeeded > 0n
         ? "Builder Pool: the contract will refuse this root until the Safe adds money for accounts that have claimed more " +
-          "than they earned. "
+          "than they earned. " +
+          (cover.morePay > 0n ? `That also gives ${usdc(cover.morePay)} USDC more regular pay now. ` : "")
         : "Builder Pool: accounts have claimed more than they earned. Client money covers that for now, so the contract " +
           `accepts this root, but the next payout spends that money. ${when(cover)} `) +
         `First check that the overpaid accounts below are right. Then ${addMoney("builder", cover.amount)}` +
@@ -302,7 +336,7 @@ function toPostAndAfter(input: ReportInput): string[] {
   const pools = POOL_NAMES.map((name) =>
     isPosted(payout.pools[name].tree, posted[name])
       ? `**${TITLES[name]}: post nothing.** The root on-chain is this one, with the right total and period end.`
-      : toPost(name, payout),
+      : toPost(name, payout, posted[name]),
   );
   // Money can arrive after the run whose roots were posted. That posting is still right. A changed file is a correction.
   const onlyMoneyArrived =
@@ -373,15 +407,20 @@ function sameRoot(expected: PostedRoot | undefined, root: PostedRoot | undefined
   return expected?.root === root?.root && expected?.total === root?.total && expected?.periodEnd === root?.periodEnd;
 }
 
-function toPost(name: PoolName, payout: Payout): string {
+function toPost(name: PoolName, payout: Payout, root: PostedRoot | undefined): string {
   const { tree } = payout.pools[name];
   if (tree === undefined) {
     return `**${TITLES[name]}: post nothing.** Nobody has earned anything from this pool yet.`;
   }
-  const replaces = payout.pools[name].accounts.length === 0;
+  const isEmpty = payout.pools[name].accounts.length === 0;
   return [
-    ...(replaces
-      ? [`${TITLES[name]}: nobody has earned anything now. This root replaces the one on-chain, which still lets people claim.`]
+    ...(isEmpty
+      ? [
+          `${TITLES[name]}: nobody has earned anything now. ` +
+            (tree.root === root?.root
+              ? "The root on-chain pays nobody either. This is the same one, with the right total and period end."
+              : "This root replaces the one on-chain, which still lets people claim."),
+        ]
       : []),
     `**${TITLES[name]}**: \`setMerkleRoot\` with`,
     table(
@@ -396,12 +435,20 @@ function toPost(name: PoolName, payout: Payout): string {
   ].join("\n\n");
 }
 
-function overpaidTable(overpaid: Overpaid[]): string {
-  return table(
-    ["Pool", "Account", "Claimed", "Earned in paid periods", "Taken from this payout", "Still to recover"],
-    overpaid.map((a) => [TITLES[a.pool], a.account, usdc(a.claimed), usdc(a.earned), usdc(a.taken), usdc(a.toRecover)]),
-    "None.",
-  );
+function overpaidSection(overpaid: Overpaid[]): string[] {
+  return [
+    table(
+      ["Pool", "Account", "Claimed", "Right amount", "Taken from this payout", "Still to recover"],
+      overpaid.map((a) => [TITLES[a.pool], a.account, usdc(a.claimed), usdc(a.earned), usdc(a.taken), usdc(a.toRecover)]),
+      "None.",
+    ),
+    ...(overpaid.some((a) => a.toRecover > 0n)
+      ? [
+          "What is still to recover comes out of later pay to the same wallet. If that wallet earns nothing any more, it won't " +
+            "come back by itself: agree with the other admin and the person how to settle it.",
+        ]
+      : []),
+  ];
 }
 
 /** The period being paid, and earlier ones the previous payout didn't cover: no report has shown those amounts yet. */
@@ -437,7 +484,7 @@ function changesSection({ changes }: ReportInput): string {
   if (changes === undefined) return "No previous payout was given.";
   return [
     list(changes.files, "The payroll file and the dormancy list say the same as last time."),
-    "Amounts that changed for periods already paid:",
+    "Amounts that the previous payout gave for its periods, and that are different now:",
     table(
       ["Pool", "Period", "Account", "Before", "Now"],
       changes.pastAmounts.map((c) => [TITLES[c.pool], String(c.period), c.account, usdc(c.before), usdc(c.now)]),

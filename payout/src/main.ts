@@ -22,7 +22,7 @@ import { checkDormancyDates, parseConfig, parseDormancy, parsePayroll } from "./
 import { readPrevious, writeFolder, writeReportOnly } from "./folder.ts";
 import { whyPause } from "./pause.ts";
 import { builderTopUp, checkHolds, closedThrough, computePayout, overpaidAccounts } from "./payout.ts";
-import { changesSince, checkNoneLost, paidThrough } from "./previous.ts";
+import { changesSince, checkNoneLost, claimedPay } from "./previous.ts";
 import { notYet, usdc, writeReport } from "./report.ts";
 
 async function main(): Promise<void> {
@@ -92,7 +92,7 @@ async function main(): Promise<void> {
     paused,
     pauseFirst,
     topUp,
-    overpaid: overpaidAccounts(payout, paidThrough(events, calendar, changes)),
+    overpaid: overpaidAccounts(payout, claimedPay(events, calendar, changes)),
     people: payroll.people,
     changes,
   });
