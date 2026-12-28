@@ -171,6 +171,39 @@ contract PaymentPoolClaimTest is PaymentPoolTestBase {
         assertEq(usdc.balanceOf(alice), 900_000);
     }
 
+    /// @dev Three roots in a row. After the second claim the pool must remember the running total, not the last
+    /// amount, or the same leaf would pay again.
+    function test_Claim_ThreeRootsPayTheLastTotalOnce() public {
+        _fund(NETWORK, 2_000_000);
+        uint256[3] memory totals = [uint256(600_000), 900_000, 1_500_000];
+        for (uint256 i; i < totals.length; ++i) {
+            bytes32[] memory leaves = _postTwo(NETWORK, totals[i], 400_000);
+            bytes32[] memory proof = TestMerkle.proof(leaves, 0);
+            vm.startPrank(alice);
+            pool.claim(NETWORK, totals[i], proof);
+            assertEq(pool.claimedOf(NETWORK, alice), totals[i]);
+            vm.expectRevert(IPaymentPool.NothingToClaim.selector);
+            pool.claim(NETWORK, totals[i], proof);
+            vm.stopPrank();
+        }
+        assertEq(usdc.balanceOf(alice), 1_500_000);
+        assertEq(_claimed(NETWORK), 1_500_000);
+    }
+
+    /// @dev A corrected root that lowers alice below what she claimed pays her nothing and takes nothing back.
+    function test_Claim_NothingFromARootBelowWhatWasClaimed() public {
+        vm.prank(alice);
+        pool.claim(NETWORK, 600_000, TestMerkle.proof(networkLeaves, 0));
+
+        bytes32[] memory leaves = _postTwo(NETWORK, 500_000, 400_000);
+        bytes32[] memory proof = TestMerkle.proof(leaves, 0);
+        vm.prank(alice);
+        vm.expectRevert(IPaymentPool.NothingToClaim.selector);
+        pool.claim(NETWORK, 500_000, proof);
+        assertEq(pool.claimedOf(NETWORK, alice), 600_000);
+        assertEq(usdc.balanceOf(alice), 600_000);
+    }
+
     function test_Claim_RevertsForWrongAmount() public {
         bytes32[] memory proof = TestMerkle.proof(networkLeaves, 0);
         vm.prank(alice);

@@ -1,0 +1,5 @@
+node_modules/
+__pycache__/
+# Pay data never goes in this public repo: real files and results live in the private one.
+/private/
+/out/

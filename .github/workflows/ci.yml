@@ -30,6 +30,39 @@ jobs:
         env:
           FOUNDRY_PROFILE: ci
 
+  payout:
+    name: Payout script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: foundry-rs/foundry-toolchain@v1.9.2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install
+        run: npm ci
+        working-directory: payout
+
+      - name: Check types
+        run: npm run typecheck
+        working-directory: payout
+
+      - name: Test the calculation against hand-worked examples and the Python check
+        run: npm test
+        working-directory: payout
+
+      - name: Build the contracts
+        run: forge build
+
+      - name: Test two payouts against the contracts on a local chain
+        run: npm run test:chain
+        working-directory: payout
+
   slither:
     name: Static analysis (Slither)
     runs-on: ubuntu-latest

@@ -8,6 +8,11 @@
 .env
 .env.*
 
+# Pay data belongs in the private repo
+/payout/payroll*.json
+/payout/dormancy*.json
+/payout/period-*/
+
 # Editors and OS
 .vscode/
 .idea/

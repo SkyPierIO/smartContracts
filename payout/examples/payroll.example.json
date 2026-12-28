@@ -1,0 +1,25 @@
+{
+  "format": "skypier-payroll-1",
+  "baseRates": [{ "fromPeriod": 1, "usdcPerHour": "20" }],
+  "people": [
+    {
+      "accounts": [{ "fromPeriod": 1, "account": "0xA1A1a1a1A1A1A1A1A1a1a1a1a1a1A1A1a1A1a1a1" }],
+      "startDate": "2026-06-01",
+      "terms": [
+        { "fromPeriod": 1, "level": "2.500", "workClass": "Full Time" },
+        { "fromPeriod": 3, "level": "2.750", "workClass": "Full Time" }
+      ]
+    },
+    {
+      "accounts": [{ "fromPeriod": 1, "account": "0xb2b2b2b2b2B2b2B2B2b2b2B2B2b2B2B2b2b2b2b2" }],
+      "startDate": "2027-01-11",
+      "terms": [{ "fromPeriod": 1, "level": "1.000", "workClass": "Part Time" }]
+    },
+    {
+      "accounts": [{ "fromPeriod": 1, "account": "0xc3c3c3c3c3c3c3c3c3C3C3c3C3C3C3c3C3C3c3c3" }],
+      "startDate": "2026-09-14",
+      "terms": [{ "fromPeriod": 1, "level": "1.500", "workClass": "Full Time Flex" }],
+      "departure": { "date": "2027-01-22", "type": "layoff" }
+    }
+  ]
+}
